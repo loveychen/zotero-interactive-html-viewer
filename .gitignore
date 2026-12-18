@@ -1,0 +1,7 @@
+dist/
+*.xpi
+.DS_Store
+__pycache__/
+*.pyc
+*.tmp.js
+marketplace-submissions/

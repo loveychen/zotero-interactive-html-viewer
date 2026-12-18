@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Interactive HTML Viewer</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    :root {
+      --bar-bg: #f3f3f4;
+      --bar-border: rgba(45, 49, 66, 0.16);
+      --bar-fg: #2d3142;
+      --bar-muted: #5a6580;
+      --btn-bg: #ffffff;
+      --btn-border: rgba(45, 49, 66, 0.22);
+      --btn-hover: rgba(191, 69, 32, 0.10);
+      --accent: #bf4520;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bar-bg: #23252c;
+        --bar-border: rgba(255, 255, 255, 0.14);
+        --bar-fg: #e7e9ee;
+        --bar-muted: #a2abbe;
+        --btn-bg: #2f333e;
+        --btn-border: rgba(255, 255, 255, 0.20);
+        --btn-hover: rgba(255, 255, 255, 0.10);
+      }
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      background: var(--bar-bg);
+      color: var(--bar-fg);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+      font-size: 12px;
+    }
+    .ihv-bar {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      background: var(--bar-bg);
+      border-bottom: 1px solid var(--bar-border);
+      user-select: none;
+      flex-wrap: wrap;
+    }
+    .ihv-badge {
+      background: #2d3142;
+      color: #ffffff;
+      border-radius: 4px;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+    .ihv-btn {
+      appearance: none;
+      border: 1px solid var(--btn-border);
+      background: var(--btn-bg);
+      color: var(--bar-fg);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-size: 12px;
+      line-height: 1.4;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .ihv-btn:hover {
+      border-color: var(--accent);
+      background: var(--btn-hover);
+    }
+    .ihv-find {
+      width: 185px;
+      padding: 3px 8px;
+      border: 1px solid var(--btn-border);
+      border-radius: 4px;
+      background: var(--btn-bg);
+      color: var(--bar-fg);
+      font-size: 12px;
+      outline: none;
+    }
+    .ihv-find:focus {
+      border-color: var(--accent);
+    }
+    .ihv-zoom-val {
+      min-width: 38px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+      color: var(--bar-muted);
+    }
+    .ihv-spacer { flex: 1 1 auto; }
+    .ihv-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--bar-muted);
+      font-size: 11.5px;
+      cursor: pointer;
+      white-space: nowrap;
+      padding: 0 4px;
+    }
+    .ihv-toggle input { margin: 0; cursor: pointer; }
+    .ihv-stage {
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      position: relative;
+      background: #ffffff;
+    }
+    #ihv-frame {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+      background: #ffffff;
+    }
+  </style>
+</head>
+<body>
+  <div class="ihv-bar" id="ihv-bar">
+    <span class="ihv-badge" id="lbl-badge">JS Interactive</span>
+    <button type="button" class="ihv-btn" id="btn-reload">↻ Reload</button>
+    <input type="search" class="ihv-find" id="find-input" placeholder="Find in page (⌘F / Enter)…">
+    <button type="button" class="ihv-btn" id="btn-find-prev">↑</button>
+    <button type="button" class="ihv-btn" id="btn-find-next">↓</button>
+    <button type="button" class="ihv-btn" id="btn-zoom-out">A−</button>
+    <span class="ihv-zoom-val" id="zoom-val">100%</span>
+    <button type="button" class="ihv-btn" id="btn-zoom-in">A+</button>
+    <button type="button" class="ihv-btn" id="btn-zoom-reset">100%</button>
+    <span class="ihv-spacer"></span>
+    <label class="ihv-toggle" id="lbl-default-wrap">
+      <input type="checkbox" id="chk-default-html" checked>
+      <span id="lbl-default-text">Default for HTML</span>
+    </label>
+    <button type="button" class="ihv-btn" id="btn-native">Native Reader</button>
+    <button type="button" class="ihv-btn" id="btn-external">External Browser</button>
+  </div>
+  <div class="ihv-stage">
+    <iframe id="ihv-frame"></iframe>
+  </div>
+  <script>
+    (function () {
+      const isZh = /^zh/i.test(navigator.language || "");
+      const isMac = /mac/i.test(navigator.platform || "");
+      const modKey = isMac ? "⌘" : "Ctrl+";
+
+      const I18N = isZh
+        ? {
+            badge: "JS 交互模式",
+            reload: "↻ 刷新",
+            reloadTitle: `重新从磁盘读取最新 HTML (${modKey}R)`,
+            findPlaceholder: `页内搜索 (${modKey}F / Enter)…`,
+            findPrevTitle: "上一匹配 (Shift+Enter)",
+            findNextTitle: "下一匹配 (Enter)",
+            zoomOutTitle: `缩小 (${modKey}−)`,
+            zoomInTitle: `放大 (${modKey}+)`,
+            zoomResetTitle: `重置缩放 (${modKey}0)`,
+            defaultText: "双击 HTML 默认用 JS 模式",
+            defaultTitle: "勾选后，在 Zotero 文献库双击 HTML 附件将默认使用本 JS 交互模式打开",
+            native: "原生阅读器（划线批注）",
+            nativeTitle: "在 Zotero 原生快照阅读器中打开以使用高亮与批注",
+            external: "外部浏览器",
+            externalTitle: "用系统默认浏览器打开该本地 HTML 文件",
+          }
+        : {
+            badge: "JS Interactive",
+            reload: "↻ Reload",
+            reloadTitle: `Reload local HTML from disk (${modKey}R)`,
+            findPlaceholder: `Find in page (${modKey}F / Enter)…`,
+            findPrevTitle: "Previous match (Shift+Enter)",
+            findNextTitle: "Next match (Enter)",
+            zoomOutTitle: `Zoom out (${modKey}−)`,
+            zoomInTitle: `Zoom in (${modKey}+)`,
+            zoomResetTitle: `Reset zoom (${modKey}0)`,
+            defaultText: "Default for HTML",
+            defaultTitle: "When checked, double-clicking local HTML attachments opens them in JS Interactive mode",
+            native: "Native Reader (Annotate)",
+            nativeTitle: "Open in Zotero's native snapshot reader for highlights and annotations",
+            external: "External Browser",
+            externalTitle: "Open this local HTML file in your system browser",
+          };
+
+      document.documentElement.lang = isZh ? "zh-CN" : "en";
+      document.getElementById("lbl-badge").textContent = I18N.badge;
+      const btnReload = document.getElementById("btn-reload");
+      btnReload.textContent = I18N.reload;
+      btnReload.title = I18N.reloadTitle;
+      const findInput = document.getElementById("find-input");
+      findInput.placeholder = I18N.findPlaceholder;
+      document.getElementById("btn-find-prev").title = I18N.findPrevTitle;
+      document.getElementById("btn-find-next").title = I18N.findNextTitle;
+      document.getElementById("btn-zoom-out").title = I18N.zoomOutTitle;
+      document.getElementById("btn-zoom-in").title = I18N.zoomInTitle;
+      document.getElementById("btn-zoom-reset").title = I18N.zoomResetTitle;
+      document.getElementById("lbl-default-text").textContent = I18N.defaultText;
+      document.getElementById("lbl-default-wrap").title = I18N.defaultTitle;
+      const btnNative = document.getElementById("btn-native");
+      btnNative.textContent = I18N.native;
+      btnNative.title = I18N.nativeTitle;
+      const btnExternal = document.getElementById("btn-external");
+      btnExternal.textContent = I18N.external;
+      btnExternal.title = I18N.externalTitle;
+
+      const frame = document.getElementById("ihv-frame");
+      const zoomVal = document.getElementById("zoom-val");
+      const chkDefault = document.getElementById("chk-default-html");
+
+      let currentZoom = 1.0;
+
+      function emitAction(action, payload) {
+        window.dispatchEvent(
+          new CustomEvent("ihv-action", {
+            detail: Object.assign({ action: action }, payload || {}),
+          })
+        );
+      }
+
+      function doFind(backwards) {
+        const q = (findInput.value || "").trim();
+        if (!q || !frame.contentWindow || typeof frame.contentWindow.find !== "function") return;
+        try {
+          frame.contentWindow.find(q, false, Boolean(backwards), true, false, true, false);
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      function applyZoom(next) {
+        currentZoom = Math.max(0.5, Math.min(2.2, Math.round(next * 10) / 10));
+        zoomVal.textContent = Math.round(currentZoom * 100) + "%";
+        emitAction("setZoom", { zoom: currentZoom });
+      }
+
+      function attachInnerHooks() {
+        try {
+          const doc = frame.contentDocument;
+          if (!doc) return;
+          doc.addEventListener("click", (e) => {
+            const target = e.target;
+            if (!target || typeof target.closest !== "function") return;
+            const a = target.closest("a[href]");
+            if (!a) return;
+            const raw = (a.getAttribute("href") || "").trim();
+            if (!raw || raw.startsWith("#")) return;
+            const resolved = a.href || "";
+            if (/^https?:\/\//i.test(resolved)) {
+              e.preventDefault();
+              e.stopPropagation();
+              emitAction("openExternalUrl", { url: resolved });
+            }
+          }, false);
+
+          doc.addEventListener("keydown", (e) => {
+            const accel = (e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey);
+            if (!accel || e.altKey) return;
+            const k = (e.key || "").toLowerCase();
+            if (k === "f") {
+              e.preventDefault();
+              findInput.focus();
+              findInput.select();
+            } else if (k === "r") {
+              e.preventDefault();
+              emitAction("reload");
+            }
+          }, true);
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      frame.addEventListener("load", attachInnerHooks);
+
+      findInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          doFind(e.shiftKey);
+        } else if (e.key === "Escape") {
+          findInput.blur();
+          if (frame.contentWindow) frame.contentWindow.focus();
+        }
+      });
+
+      document.getElementById("btn-find-prev").addEventListener("click", () => doFind(true));
+      document.getElementById("btn-find-next").addEventListener("click", () => doFind(false));
+      btnReload.addEventListener("click", () => emitAction("reload"));
+      document.getElementById("btn-zoom-out").addEventListener("click", () => applyZoom(currentZoom - 0.1));
+      document.getElementById("btn-zoom-in").addEventListener("click", () => applyZoom(currentZoom + 0.1));
+      document.getElementById("btn-zoom-reset").addEventListener("click", () => applyZoom(1.0));
+      btnNative.addEventListener("click", () => emitAction("openNative"));
+      btnExternal.addEventListener("click", () => emitAction("openExternalFile"));
+      chkDefault.addEventListener("change", () => emitAction("setDefaultForHtml", { enabled: chkDefault.checked }));
+
+      window.addEventListener("keydown", (e) => {
+        const accel = (e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey);
+        if (!accel || e.altKey) return;
+        const k = (e.key || "").toLowerCase();
+        if (k === "f") {
+          e.preventDefault();
+          findInput.focus();
+          findInput.select();
+        } else if (k === "r") {
+          e.preventDefault();
+          emitAction("reload");
+        } else if (k === "=" || k === "+") {
+          e.preventDefault();
+          applyZoom(currentZoom + 0.1);
+        } else if (k === "-") {
+          e.preventDefault();
+          applyZoom(currentZoom - 0.1);
+        } else if (k === "0") {
+          e.preventDefault();
+          applyZoom(1.0);
+        }
+      }, true);
+
+      window.__ihvReady = true;
+    })();
+  </script>
+</body>
+</html>
