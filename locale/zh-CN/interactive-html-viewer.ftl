@@ -1,6 +1,4 @@
 ihv-menu-open-interactive =
-    .label = 在交互式标签页中打开（支持 JS）
-ihv-menu-switch-interactive =
-    .label = 切换为交互式标签页（支持 JS）
+    .label = 在原生阅读器中打开 HTML（启用 JS）
 ihv-menu-compare-sibling =
-    .label = 分屏对比同文献附件（HTML / PDF）
+    .label = 双原生阅读器分屏对比（同文献附件）

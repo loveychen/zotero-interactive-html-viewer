@@ -1,6 +1,4 @@
 ihv-menu-open-interactive =
-    .label = Open in Interactive Tab (JS Enabled)
-ihv-menu-switch-interactive =
-    .label = Switch to Interactive Tab (JS Enabled)
+    .label = Open HTML with JavaScript Enabled
 ihv-menu-compare-sibling =
-    .label = Compare HTML & Sibling Attachment (Split View)
+    .label = Compare Sibling Attachments (Dual Native Readers)

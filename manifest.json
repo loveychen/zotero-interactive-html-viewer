@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Interactive HTML Viewer",
-  "version": "1.3.0",
-  "description": "Read local HTML attachments in Zotero with full JavaScript, synced right sidebar, single-tab sibling switching, and symmetric HTML/PDF side-by-side compare view.",
+  "version": "2.0.0",
+  "description": "Enhance Zotero's native reader in-place: run full JavaScript inside HTML snapshots with native highlights & annotations, switch sibling attachments in one tab, and compare HTML/PDF side-by-side in dual native readers.",
   "homepage_url": "https://github.com/loveychen/zotero-interactive-html-viewer",
   "author": "loveychen",
   "icons": {

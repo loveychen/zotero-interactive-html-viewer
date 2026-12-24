@@ -1,87 +1,75 @@
 # Zotero Interactive HTML Viewer
 
-English | [简体中文](./README_CN.md)
+**Enhance Zotero's native reader in-place** — run full JavaScript inside HTML snapshots without losing native highlights, underlines, notes, sidebars, or session restore, and compare sibling HTML/PDF attachments side-by-side in **dual native readers**.
 
-[![Latest Release](https://img.shields.io/github/v/release/loveychen/zotero-interactive-html-viewer?color=bf4520)](https://github.com/loveychen/zotero-interactive-html-viewer/releases/latest)
-[![Zotero Compatibility](https://img.shields.io/badge/Zotero-8%20%E2%80%93%2011-2d3142)](https://www.zotero.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-5a6580.svg)](./LICENSE)
+> Built for Zotero 8, 9, 10, and 11 (`strict_min_version: 8.0`, `strict_max_version: 11.*`).
 
-A lightweight, native-feeling plugin for **Zotero 8 / 9 / 10 / 11** that turns local HTML attachments into first-class interactive reading tabs—with **full JavaScript execution**, **synced Zotero right sidebar**, **single-tab attachment switching**, and **symmetric HTML / PDF side-by-side compare reading** under the same item.
+---
 
-> **Why this plugin?**
-> Zotero's built-in snapshot reader disables JavaScript to keep annotation coordinates stable. That works well for static pages, but breaks interactive single-file reports, Distill / Explorable Explanations, interactive SVG diagrams, tabbed dashboards, MathJax/KaTeX formulas, and collapsible views. **Interactive HTML Viewer** runs full ES6+ JavaScript right inside a Zotero tab while staying seamlessly integrated with your native PDF reader and Item/Notes sidebar.
+## Why v2.0?
+
+Zotero's built-in HTML snapshot reader already provides a rich annotation engine (highlights, underlines, notes, outline, reading mode, dark themes, synced right sidebar) rendered via a non-destructive Shadow DOM overlay, plus a network-level `BlockingObserver` that blocks all external `http://` and `https://` requests. However, it disables JavaScript via `iframe[sandbox]` and a strict `script-src` CSP, breaking interactive HTML reports, tabs, charts, diagrams, and toggles.
+
+Instead of replacing Zotero's reader with a separate custom tab, **Interactive HTML Viewer v2.0 enhances Zotero's native reader directly in-place**:
+
+### Key Features
+
+1. **In-Place JavaScript inside Zotero's Native Snapshot Reader (`⚡ JS On / Off`)**
+   - Unlocks `allow-scripts` and local-only `script-src` inside Zotero's own `SnapshotView` iframe while keeping Zotero's `BlockingObserver` blocking all external `http/https` network traffic.
+   - **100% Native Annotations Preserved**: Highlight, underline, add notes, browse the left Annotations/Outline sidebar, and use the native right Context Pane (`Info`, `Notes`, `Tags`, `Related`, `Attachments`).
+   - **Dynamic DOM ↔ Annotation Overlay Sync**: A lightweight `MutationObserver` + `ResizeObserver` re-aligns Zotero's Shadow DOM annotation overlay whenever page JavaScript switches tabs, expands accordions, or toggles `<details>`.
+   - **Per-Document Toggle**: Click `⚡ JS On / Off` right in Zotero's native toolbar to switch between interactive mode and strict static snapshot mode at any time (remembered per attachment).
+
+2. **Single-Tab Sibling Attachment Switching (Zero Extra Tabs)**
+   - Items with multiple attachments get a compact attachment selector directly inside Zotero's native reader toolbar (works on both PDF and HTML tabs).
+   - Switching attachments via the dropdown—or double-clicking a sibling attachment of the same parent item—reuses the existing tab in-place instead of cluttering the tab bar.
+
+3. **Dual-Native-Reader Split-Screen Compare (`◫ Compare`)**
+   - Click `◫ Compare` on any native PDF or HTML tab (when the same item has a sibling attachment) to mount a **second full native Zotero Reader** side-by-side inside the same tab.
+   - **Both panes are full native Zotero Readers**: annotate both your PDF and your interactive HTML report simultaneously.
+   - **Zero Primary-File Assumption**: Whichever attachment you start from stays untouched on the left; press `⇄` to swap left/right instantly with zero reload, `⬓` to toggle horizontal/vertical split, drag the divider to resize (double-click to reset 50/50), or switch among multiple sibling attachments from the compare header.
 
 ---
 
 ## Screenshots
 
-### 1. Full Interactive HTML Reading + Synced Zotero Right Sidebar
-Interactive tabs, SVGs, zoom, in-page find, sibling attachment dropdown, and live-synced Zotero Item/Notes sidebar (`ZoteroContextPane`) with a native top-right sidebar toggle button.
+### 1. Native HTML Reader with Full JS, Native Annotation Toolbar & Synced Right Sidebar
+![Native Interactive HTML Reader with Toolbar and Synced Sidebar](docs/screenshots/01-interactive-html-sidebar.png)
 
-![Interactive HTML Viewer with synced Zotero right sidebar](./docs/screenshots/01-interactive-html-sidebar.png)
+### 2. Dual-Native-Reader Compare: Interactive HTML ↔ Annotated HTML Snapshot
+![Dual Native Reader HTML to HTML Compare](docs/screenshots/02-compare-html-html.png)
 
-### 2. Same-Item Side-by-Side Compare (HTML ↔ HTML)
-Compare two HTML attachments of the same item in one tab—for example, the original interactive Distill article on the left and a deep-reading / bilingual study report on the right—with a draggable split divider, horizontal/vertical toggle, and instant left/right swap (`⇄`).
-
-![Side-by-side HTML compare view inside Zotero](./docs/screenshots/02-compare-html-html.png)
-
-### 3. Native PDF Reader Toolbar Integration (Zero Clutter on PDF-Only Items)
-When viewing a PDF whose parent item also has an HTML attachment, two native-styled buttons (`HTML [JS]` and `◫ Compare HTML`) appear automatically in Zotero's PDF toolbar. Pure PDF-only items remain untouched.
-
-![Native Zotero PDF toolbar with HTML and Compare HTML buttons](./docs/screenshots/03-native-pdf-toolbar.png)
-
-### 4. Symmetric PDF ↔ HTML Side-by-Side Compare (Zero Extra Tabs)
-Click `◫ Compare HTML` directly from a PDF tab to open a symmetric split view in-place—your PDF stays on the left (rendered by Zotero's built-in PDF.js) and the sibling HTML opens on the right, with instant `⇄` swap and no extra tabs created.
-
-![Side-by-side PDF and HTML compare view inside Zotero](./docs/screenshots/04-compare-pdf-html.png)
-
----
-
-## Key Features
-
-- **Full JavaScript inside Zotero Tabs**: Uses Zotero's own `chrome://` host browser + full-capability `<iframe>` pattern, supporting ES6+ JS, interactive tabs, `<dialog>` lightboxes, interactive SVGs, charts, and dynamic layouts.
-- **Native Zotero Tab & Right-Sidebar Integration**:
-  - Displays proper Zotero tab titles (respecting Zotero's *Show tabs as* preference and surviving cloud sync/metadata edits).
-  - Syncs Zotero's right-hand Item & Notes sidebar (`ZoteroContextPane`) in both directions, complete with a **Right Sidebar Toggle (`◫`)** button at the far right of the toolbar.
-- **Single-Tab Sibling Attachment Switching**:
-  - Switch among multiple attachments of the **same item** (HTML ↔ HTML or HTML ↔ PDF) via the toolbar dropdown, the right-hand *Attachments* pane, or library double-click—**reusing the same tab in-place** instead of piling up duplicate tabs.
-- **Same-Item Side-by-Side Compare View (HTML ↔ HTML & PDF ↔ HTML)**:
-  - **Assumption-free & symmetric**: Whether your primary file is **PDF** or **HTML**, whichever file you start from stays on the left, and the sibling attachment opens on the right.
-  - **1-click entry**: Click `Compare` in the HTML toolbar, or click `◫ Compare HTML` right inside Zotero's native PDF reader toolbar (or via right-click context menus).
-  - **Full split controls**: Draggable splitter (double-click to reset 50/50), Left/Right ↔ Top/Bottom toggle (`⬓`), instant zero-reload swap (`⇄`) for both HTML and PDF, and built-in Zotero PDF.js rendering.
-- **Essential Reading Toolbar & Shortcuts**:
-  - **Hot Reload (`⌘R` / `Ctrl+R`)** straight from disk after editing a local HTML file.
-  - **Find in Page (`⌘F` / `Ctrl+F`, `Enter` / `Shift+Enter`)** and **Zoom (`⌘+` / `⌘−` / `⌘0`)**.
-  - **Double-Click Default (Toggleable)** via the toolbar checkbox (**Default for HTML**); never interferes with PDF/EPUB or external snapshot handlers.
-  - **One-Click Native Reader** (for highlights & annotations) and **One-Click External Browser**.
-  - **External Link Protection**: Clicking `http(s)://` links opens your system browser instead of navigating away from the tab.
-- **Bilingual UI (English / 简体中文)** & automatic light/dark mode styling.
-
----
-
-## Compatibility
-
-- **Zotero `8.0` – `11.*`** (end-to-end verified on **Zotero `10.0.11` / Gecko ESR 140**)
+### 3. Dual-Native-Reader Compare: Native PDF ↔ Interactive HTML (Both Panes Annotatable)
+![Dual Native Reader PDF to HTML Compare](docs/screenshots/04-compare-pdf-html.png)
 
 ---
 
 ## Installation
 
-### Option 1: From GitHub Releases (or Zotero Add-on Market)
-1. Download `zotero-interactive-html-viewer.xpi` from the [latest release](https://github.com/loveychen/zotero-interactive-html-viewer/releases/latest).
-2. In Zotero, open **Tools → Plugins**.
-3. Click the gear icon (**⚙**) → **Install Plugin From File...** and select the downloaded `.xpi`.
+1. Download the latest `zotero-interactive-html-viewer.xpi` from [Releases](https://github.com/loveychen/zotero-interactive-html-viewer/releases/latest).
+2. In Zotero, open **Tools → Plugins** (`工具 → 插件`).
+3. Click the gear icon (`⚙`) → **Install Plugin From File...** and choose the `.xpi`.
 
-### Option 2: Build from Source
-Requires Python 3 and Node.js (used for JS syntax validation):
-
-```bash
-python3 build_xpi.py
-# Output: dist/zotero-interactive-html-viewer.xpi and dist/update.json
-```
+Auto-updates are configured via `releases/latest/download/update.json`.
 
 ---
 
+## Security Model
+
+- Zotero disables JavaScript in HTML snapshots by default for untrusted web captures.
+- With `⚡ JS On`, local inline/bundled scripts execute inside the snapshot iframe while Zotero's native `BlockingObserver` continues blocking all `http://` and `https://` requests and `reader.html` remains an unprivileged `type="content"` page (no `Components`/`Zotero`/`IOUtils` chrome access).
+- You can disable JavaScript for any untrusted snapshot in one click via the toolbar's `⚡ JS On / Off` button, or change the default via Zotero Config Editor (`extensions.interactiveHtmlViewer.defaultForHtml`).
+
+---
+
+## Development & Build
+
+```bash
+python3 build_xpi.py
+```
+
+Outputs `dist/zotero-interactive-html-viewer.xpi`, root `zotero-interactive-html-viewer.xpi`, and `dist/update.json` (with SHA-256 hash).
+
 ## License
 
-[MIT](./LICENSE) © 2026 [loveychen](https://github.com/loveychen)
+MIT

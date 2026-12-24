@@ -1,42 +1,72 @@
-/* global Zotero, Services */
+/* global Zotero, Services, Components */
 
 (function () {
   const PLUGIN_ID = "interactive-html-viewer@loveychen.github.io";
-  const TAB_TYPE = "interactivehtml";
   const FTL_FILE = "interactive-html-viewer.ftl";
   const ICON_URI = "chrome://interactive-html-viewer/content/icons/icon.svg";
-  const HOST_URI = "chrome://interactive-html-viewer/content/host.html";
-  const PDFJS_VIEWER_URI = "resource://zotero/reader/pdf/web/viewer.html?file=";
-  const PREF_DEFAULT_FOR_HTML = "extensions.interactiveHtmlViewer.defaultForHtml";
+  const READER_HTML_URI = "resource://zotero/reader/reader.html";
+
+  const PREF_JS_DEFAULT = "extensions.interactiveHtmlViewer.defaultForHtml";
+  const PREF_JS_OVERRIDES = "extensions.interactiveHtmlViewer.jsOverrides";
 
   const registeredMenus = [];
-  const activeTabCleanups = new Map();
-  const activeTabs = new Map();
   const registeredWindows = new Set();
-  const originalGetStateMap = new WeakMap();
+  const compareSessions = new Map(); // tabID -> session object
+  const windowLoadListeners = new Map(); // win -> listener fn
   let originalFileHandlersOpen = null;
-  let bypassNextHookForItemID = null;
   let readerToolbarHandler = null;
+  let notifierID = null;
 
   function isZhLocale() {
     return /^zh/i.test(Zotero.locale || "");
   }
 
-  function getDefaultForHtml() {
+  function getDefaultJsEnabled() {
     try {
-      const val = Zotero.Prefs.get(PREF_DEFAULT_FOR_HTML, true);
+      const val = Zotero.Prefs.get(PREF_JS_DEFAULT, true);
       return val === undefined ? true : Boolean(val);
     } catch (e) {
       return true;
     }
   }
 
-  function setDefaultForHtml(enabled) {
+  function getJsOverrides() {
     try {
-      Zotero.Prefs.set(PREF_DEFAULT_FOR_HTML, Boolean(enabled), true);
+      const raw = Zotero.Prefs.get(PREF_JS_OVERRIDES, true);
+      if (typeof raw === "string" && raw.trim()) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          return parsed;
+        }
+      }
+    } catch (e) {
+      // ignore corrupt pref
+    }
+    return {};
+  }
+
+  function setJsOverrideForKey(itemKey, enabled) {
+    if (!itemKey) return;
+    try {
+      const overrides = getJsOverrides();
+      const def = getDefaultJsEnabled();
+      if (Boolean(enabled) === def) {
+        delete overrides[itemKey];
+      } else {
+        overrides[itemKey] = Boolean(enabled);
+      }
+      Zotero.Prefs.set(PREF_JS_OVERRIDES, JSON.stringify(overrides), true);
     } catch (e) {
       Zotero.logError(e);
     }
+  }
+
+  function isJsEnabledForKey(itemKey) {
+    const overrides = getJsOverrides();
+    if (itemKey && Object.prototype.hasOwnProperty.call(overrides, itemKey)) {
+      return Boolean(overrides[itemKey]);
+    }
+    return getDefaultJsEnabled();
   }
 
   function isHtmlAttachment(item) {
@@ -69,127 +99,36 @@
     return name.endsWith(".pdf");
   }
 
+  function isEpubAttachment(item) {
+    if (!item || typeof item.isAttachment !== "function" || !item.isAttachment()) {
+      return false;
+    }
+    if (item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) {
+      return false;
+    }
+    const mime = (item.attachmentContentType || "").toLowerCase();
+    const name = (item.attachmentFilename || "").toLowerCase();
+    return mime === "application/epub+zip" || name.endsWith(".epub");
+  }
+
   function getAttachmentKind(item) {
     if (!item) return "FILE";
     if (item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) return "URL";
     if (isPdfAttachment(item)) return "PDF";
     if (isHtmlAttachment(item)) return "HTML";
-    const mime = (item.attachmentContentType || "").toLowerCase();
-    const fname = (item.attachmentFilename || "").toLowerCase();
-    if (mime === "application/epub+zip" || fname.endsWith(".epub")) return "EPUB";
+    if (isEpubAttachment(item)) return "EPUB";
     return "FILE";
   }
 
-  function isCompareSupportedAttachment(item) {
-    return Boolean(item && !item.deleted && (isHtmlAttachment(item) || isPdfAttachment(item)));
-  }
-
-  function pickBestHtmlAttachment(attIDs) {
-    if (!attIDs || attIDs.length === 0) return null;
-    const atts = Zotero.Items.get(attIDs).filter(isHtmlAttachment);
-    if (atts.length === 0) return null;
-    atts.sort((a, b) => {
-      const aSnap =
-        (a.getField("title") || "").trim().toLowerCase() === "snapshot" ? 1 : 0;
-      const bSnap =
-        (b.getField("title") || "").trim().toLowerCase() === "snapshot" ? 1 : 0;
-      if (aSnap !== bSnap) return aSnap - bSnap;
-      return (b.dateAdded || "").localeCompare(a.dateAdded || "");
-    });
-    return atts[0];
-  }
-
-  function findHtmlAttachment(items) {
-    if (!Array.isArray(items) || items.length === 0) {
-      return null;
-    }
-    const validItems = items.filter(Boolean);
-    if (validItems.length === 0) {
-      return null;
-    }
-
-    for (const item of validItems) {
-      if (isHtmlAttachment(item)) {
-        return item;
-      }
-    }
-
-    if (validItems.length === 1) {
-      const single = validItems[0];
-      if (typeof single.isRegularItem === "function" && single.isRegularItem()) {
-        return pickBestHtmlAttachment(single.getAttachments());
-      }
-      // If a non-HTML attachment (e.g. PDF tab or PDF row) is selected, look up sibling HTML on its parent item
-      if (
-        typeof single.isAttachment === "function" &&
-        single.isAttachment() &&
-        single.parentItem &&
-        typeof single.parentItem.isRegularItem === "function" &&
-        single.parentItem.isRegularItem()
-      ) {
-        return pickBestHtmlAttachment(single.parentItem.getAttachments());
-      }
-    }
-
-    return null;
-  }
-
-  function findComparePair(items) {
-    if (!Array.isArray(items) || items.length === 0) return null;
-    const validItems = items.filter(Boolean);
-    if (validItems.length !== 1) return null;
-    const single = validItems[0];
-    const htmlAtt = findHtmlAttachment([single]);
-    if (!htmlAtt) return null;
-
-    // If user invoked on a specific non-HTML attachment (e.g. PDF tab), pair that exact attachment with sibling HTML
-    if (
-      typeof single.isAttachment === "function" &&
-      single.isAttachment() &&
-      single.id !== htmlAtt.id &&
-      isCompareSupportedAttachment(single)
-    ) {
-      return { primaryHtml: htmlAtt, compareAtt: single };
-    }
-
-    const candidates = getComparableSiblingAttachments(htmlAtt);
-    if (candidates.length === 0) return null;
-    // Prefer PDF first when comparing from a parent item, else first sibling HTML
-    candidates.sort((a, b) => {
-      const score = (x) => (x.kind === "PDF" ? 0 : 1);
-      return score(a) - score(b);
-    });
-    return { primaryHtml: htmlAtt, compareAtt: candidates[0].item };
-  }
-
-  async function computeTabTitle(attachment, fallbackTitle) {
-    if (!attachment) {
-      return fallbackTitle || "HTML [JS]";
-    }
-    let baseTitle = "";
-    try {
-      if (typeof attachment.getTabTitle === "function") {
-        baseTitle = await attachment.getTabTitle();
-      }
-    } catch (e) {
-      Zotero.logError(e);
-    }
-    if (!baseTitle) {
-      const parentTitle = attachment.parentItem
-        ? attachment.parentItem.getDisplayTitle()
-        : "";
-      const attTitle =
-        attachment.getField("title") || attachment.attachmentFilename || "HTML";
-      baseTitle =
-        parentTitle && parentTitle !== attTitle
-          ? `${attTitle} - ${parentTitle}`
-          : attTitle;
-    }
-    const clean = String(baseTitle).replace(/[\u0000-\u001F\u007F-\u009F]/g, "").trim();
-    if (!clean) {
-      return fallbackTitle || "HTML [JS]";
-    }
-    return clean.endsWith(" [JS]") ? clean : `${clean} [JS]`;
+  function isReaderSupportedAttachment(item) {
+    return Boolean(
+      item &&
+        !item.deleted &&
+        typeof item.isAttachment === "function" &&
+        item.isAttachment() &&
+        item.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_URL &&
+        Boolean(item.attachmentReaderType)
+    );
   }
 
   function getSiblingAttachments(attachment) {
@@ -205,10 +144,11 @@
       .map((a) => ({
         item: a,
         id: a.id,
+        key: a.key,
         kind: getAttachmentKind(a),
         title: a.getField("title") || a.attachmentFilename || `#${a.id}`,
         current: a.id === attachment.id,
-        comparable: isCompareSupportedAttachment(a),
+        comparable: isReaderSupportedAttachment(a),
       }));
   }
 
@@ -218,982 +158,1096 @@
     );
   }
 
-  function updateAttachmentControls(hostDoc, primaryAttachment, compareAttachment) {
+  function pickDefaultCompareSibling(currentAtt) {
+    const siblings = getComparableSiblingAttachments(currentAtt);
+    if (siblings.length === 0) return null;
+    const curIsHtml = isHtmlAttachment(currentAtt);
+    siblings.sort((a, b) => {
+      // Cross-format pairing preferred first (PDF <-> HTML), then newest
+      const aScore = curIsHtml
+        ? a.kind === "PDF"
+          ? 0
+          : a.kind === "HTML"
+            ? 1
+            : 2
+        : a.kind === "HTML"
+          ? 0
+          : a.kind === "PDF"
+            ? 1
+            : 2;
+      const bScore = curIsHtml
+        ? b.kind === "PDF"
+          ? 0
+          : b.kind === "HTML"
+            ? 1
+            : 2
+        : b.kind === "HTML"
+          ? 0
+          : b.kind === "PDF"
+            ? 1
+            : 2;
+      if (aScore !== bScore) return aScore - bScore;
+      return (b.item.dateAdded || "").localeCompare(a.item.dateAdded || "");
+    });
+    return siblings[0].item;
+  }
+
+  function findComparePairFromSelection(items) {
+    if (!Array.isArray(items) || items.length !== 1 || !items[0]) return null;
+    const single = items[0];
+    if (typeof single.isAttachment === "function" && single.isAttachment()) {
+      if (!isReaderSupportedAttachment(single)) return null;
+      const sibling = pickDefaultCompareSibling(single);
+      if (!sibling) return null;
+      return { primaryAtt: single, compareAtt: sibling };
+    }
+    if (typeof single.isRegularItem === "function" && single.isRegularItem()) {
+      const atts = Zotero.Items.get(single.getAttachments() || []).filter(
+        isReaderSupportedAttachment
+      );
+      if (atts.length < 2) return null;
+      // Prefer PDF + HTML pair if present, otherwise first two supported attachments
+      const pdf = atts.find(isPdfAttachment);
+      const html = atts.find(isHtmlAttachment);
+      if (pdf && html) {
+        return { primaryAtt: pdf, compareAtt: html };
+      }
+      return { primaryAtt: atts[0], compareAtt: atts[1] };
+    }
+    return null;
+  }
+
+  function findHtmlAttachment(items) {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const valid = items.filter(Boolean);
+    for (const item of valid) {
+      if (isHtmlAttachment(item)) return item;
+    }
+    if (valid.length === 1) {
+      const single = valid[0];
+      if (typeof single.isRegularItem === "function" && single.isRegularItem()) {
+        const atts = Zotero.Items.get(single.getAttachments() || []).filter(isHtmlAttachment);
+        return atts[0] || null;
+      }
+      if (
+        typeof single.isAttachment === "function" &&
+        single.isAttachment() &&
+        single.parentItem &&
+        typeof single.parentItem.isRegularItem === "function" &&
+        single.parentItem.isRegularItem()
+      ) {
+        const atts = Zotero.Items.get(single.parentItem.getAttachments() || []).filter(
+          isHtmlAttachment
+        );
+        return atts[0] || null;
+      }
+    }
+    return null;
+  }
+
+  // =========================================================================
+  // 1. Content-Realm Patch for Zotero Native Snapshot Reader (reader.html)
+  //    - Unlocks sandbox="allow-scripts" + local-only script-src CSP
+  //    - Keeps Zotero's native Shadow DOM annotations, toolbar, sidebars, &
+  //      BlockingObserver (which blocks all external http/https requests)
+  //    - Syncs dynamic DOM mutations (tabs, accordions, details) back to
+  //      DOMView._renderAnnotations() so highlights stay pixel-aligned
+  // =========================================================================
+
+  function buildReaderPatchScript(defaultEnabled, overridesMap) {
+    const cfgJson = JSON.stringify({
+      defaultEnabled: Boolean(defaultEnabled),
+      overrides: overridesMap || {},
+    });
+    return `(function () {
+  if (window.__ihvPatched) return;
+  window.__ihvPatched = true;
+
+  var cfg = ${cfgJson};
+  window.__ihvDefaultEnabled = Boolean(cfg.defaultEnabled);
+  window.__ihvOverrides = cfg.overrides || {};
+  window.__ihvJsEnabled = window.__ihvDefaultEnabled;
+  window.__ihvCurrentKey = null;
+  window.__ihvInternalReader = null;
+
+  function resolveJsEnabled(itemKey) {
+    if (itemKey && Object.prototype.hasOwnProperty.call(window.__ihvOverrides, itemKey)) {
+      return Boolean(window.__ihvOverrides[itemKey]);
+    }
+    return Boolean(window.__ihvDefaultEnabled);
+  }
+
+  window.__ihvUpdateConfig = function (defaultEnabled, overrides) {
+    window.__ihvDefaultEnabled = Boolean(defaultEnabled);
+    if (overrides && typeof overrides === "object") {
+      window.__ihvOverrides = overrides;
+    }
+    if (window.__ihvCurrentKey) {
+      window.__ihvJsEnabled = resolveJsEnabled(window.__ihvCurrentKey);
+    }
+  };
+
+  window.__ihvSetJsEnabled = function (enabled, itemKey) {
+    if (itemKey) {
+      window.__ihvCurrentKey = itemKey;
+      window.__ihvOverrides[itemKey] = Boolean(enabled);
+    }
+    window.__ihvJsEnabled = Boolean(enabled);
+  };
+
+  window.__ihvBindInternalReader = function (internalReader, itemKey, enabled) {
+    if (internalReader) {
+      window.__ihvInternalReader = internalReader;
+    }
+    if (itemKey) {
+      window.__ihvCurrentKey = itemKey;
+    }
+    if (typeof enabled === "boolean") {
+      window.__ihvJsEnabled = enabled;
+    }
+  };
+
+  function rewriteCspForJs(csp) {
+    var s = String(csp || "");
+    var allowed = "script-src 'unsafe-inline' 'unsafe-eval' zotero: blob: data:";
+    if (/script-src\\s+[^;]*/i.test(s)) {
+      return s.replace(/script-src\\s+[^;]*/i, allowed);
+    }
+    return s ? s + "; " + allowed : allowed;
+  }
+
+  function rewriteSrcdocForJs(html) {
+    var str = String(html || "");
+    return str.replace(
+      /<meta\\b[^>]*http-equiv\\s*=\\s*["']?Content-Security-Policy["']?[^>]*>/i,
+      function (tag) {
+        return tag.replace(/content\\s*=\\s*(["'])([\\s\\S]*?)\\1/i, function (m, q, val) {
+          return "content=" + q + rewriteCspForJs(val) + q;
+        });
+      }
+    );
+  }
+
+  function isSnapshotViewIframe(el) {
     try {
-      const siblings = getSiblingAttachments(primaryAttachment);
-
-      // 1. Primary toolbar sibling attachment switcher
-      const select = hostDoc && hostDoc.getElementById("att-switcher");
-      if (select) {
-        if (siblings.length < 2) {
-          select.hidden = true;
-        } else {
-          select.dataset.currentId = String(primaryAttachment.id);
-          while (select.firstChild) {
-            select.firstChild.remove();
-          }
-          for (const s of siblings) {
-            const opt = hostDoc.createElement("option");
-            opt.value = String(s.id);
-            opt.textContent = `[${s.kind}] ${s.title}`;
-            if (s.current) {
-              opt.selected = true;
-            }
-            select.appendChild(opt);
-          }
-          select.value = String(primaryAttachment.id);
-          select.hidden = false;
-        }
-      }
-
-      // 2. Compare button & Compare pane sibling attachment dropdown (same item ONLY!)
-      const comparableSiblings = siblings.filter((s) => !s.current && s.comparable);
-      const btnCompare = hostDoc && hostDoc.getElementById("btn-compare");
-      if (btnCompare) {
-        btnCompare.hidden = comparableSiblings.length === 0;
-      }
-
-      const compareSelect = hostDoc && hostDoc.getElementById("compare-switcher");
-      if (compareSelect) {
-        while (compareSelect.firstChild) {
-          compareSelect.firstChild.remove();
-        }
-        const activeCompareId = compareAttachment ? compareAttachment.id : null;
-        for (const s of comparableSiblings) {
-          const opt = hostDoc.createElement("option");
-          opt.value = String(s.id);
-          opt.textContent = `[${s.kind}] ${s.title}`;
-          if (s.id === activeCompareId) {
-            opt.selected = true;
-          }
-          compareSelect.appendChild(opt);
-        }
-        if (activeCompareId && comparableSiblings.some((s) => s.id === activeCompareId)) {
-          compareSelect.value = String(activeCompareId);
-        }
-      }
+      if (!el || el.tagName !== "IFRAME") return false;
+      var sb = el.sandbox;
+      if (!sb) return false;
+      // DOMView sets both allow-same-origin and allow-modals (FootnotePopup only sets allow-same-origin)
+      return sb.contains("allow-same-origin") && sb.contains("allow-modals");
     } catch (e) {
-      Zotero.logError(e);
+      return false;
     }
   }
 
-  function syncSidebarButtonState(hostDoc, isOpen) {
+  function findViewsForIframe(iframe) {
+    var out = [];
+    var r = window.__ihvInternalReader;
+    if (!r) return out;
+    if (r._primaryView && r._primaryView._iframe === iframe) {
+      out.push(r._primaryView);
+    }
+    if (r._secondaryView && r._secondaryView._iframe === iframe) {
+      out.push(r._secondaryView);
+    }
+    return out;
+  }
+
+  function attachDynamicAnnotationSync(iframe) {
+    if (!iframe || iframe.__ihvSyncAttached) return;
+    iframe.__ihvSyncAttached = true;
+
+    iframe.addEventListener("load", function () {
+      try {
+        var doc = iframe.contentDocument;
+        var win = iframe.contentWindow;
+        if (!doc || !doc.body || !win) return;
+
+        var timer = null;
+        var scheduled = false;
+
+        function refreshAnnotations() {
+          timer = null;
+          scheduled = false;
+          try {
+            var views = findViewsForIframe(iframe);
+            for (var i = 0; i < views.length; i++) {
+              var v = views[i];
+              if (!v || typeof v._renderAnnotations !== "function") continue;
+              if (v._displayedAnnotationCache && typeof v._displayedAnnotationCache === "object") {
+                v._displayedAnnotationCache = new WeakMap();
+              }
+              if (v._boundingPageRectCache && typeof v._boundingPageRectCache === "object") {
+                v._boundingPageRectCache = new WeakMap();
+              }
+              v._renderAnnotations();
+            }
+          } catch (e) {
+            // ignore transient layout errors
+          }
+        }
+
+        function scheduleRefresh() {
+          if (scheduled) return;
+          scheduled = true;
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(function () {
+            if (typeof win.requestAnimationFrame === "function") {
+              win.requestAnimationFrame(refreshAnnotations);
+            } else {
+              refreshAnnotations();
+            }
+          }, 55);
+        }
+
+        function isInsideAnnotationOverlay(node) {
+          var cur = node;
+          while (cur) {
+            if (cur.id === "annotation-overlay") return true;
+            cur = cur.parentNode || cur.host;
+          }
+          return false;
+        }
+
+        var mo = new win.MutationObserver(function (mutations) {
+          for (var i = 0; i < mutations.length; i++) {
+            var m = mutations[i];
+            if (!isInsideAnnotationOverlay(m.target)) {
+              scheduleRefresh();
+              return;
+            }
+          }
+        });
+
+        mo.observe(doc.body, {
+          attributes: true,
+          attributeFilter: [
+            "class",
+            "style",
+            "hidden",
+            "open",
+            "aria-hidden",
+            "aria-expanded",
+            "aria-selected",
+          ],
+          childList: true,
+          subtree: true,
+        });
+
+        if (typeof win.ResizeObserver === "function") {
+          var ro = new win.ResizeObserver(function () {
+            scheduleRefresh();
+          });
+          ro.observe(doc.body);
+        }
+
+        // Prevent DOMView._handleClick from overriding JS-handled '#' / 'javascript:' links
+        // when page JS already called event.preventDefault()
+        doc.addEventListener("click", function (ev) {
+          var a = ev.target && ev.target.closest ? ev.target.closest("a") : null;
+          if (!a) return;
+          var href = (a.getAttribute("href") || "").trim();
+          if (ev.defaultPrevented && (!href || href === "#" || /^javascript:/i.test(href))) {
+            ev.stopPropagation();
+          }
+        }, false);
+      } catch (e) {
+        // ignore
+      }
+    });
+  }
+
+  // Wrap HTMLIFrameElement.prototype.setAttribute for 'csp'
+  var origSetAttr = HTMLIFrameElement.prototype.setAttribute;
+  HTMLIFrameElement.prototype.setAttribute = function (name, value) {
+    if (
+      window.__ihvJsEnabled &&
+      String(name).toLowerCase() === "csp" &&
+      isSnapshotViewIframe(this)
+    ) {
+      try {
+        this.sandbox.add("allow-scripts");
+      } catch (e) {}
+      return origSetAttr.call(this, name, rewriteCspForJs(value));
+    }
+    return origSetAttr.call(this, name, value);
+  };
+
+  // Wrap HTMLIFrameElement.prototype.srcdoc setter
+  var srcdocDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "srcdoc");
+  if (srcdocDesc && typeof srcdocDesc.set === "function") {
+    Object.defineProperty(HTMLIFrameElement.prototype, "srcdoc", {
+      configurable: true,
+      enumerable: srcdocDesc.enumerable,
+      get: srcdocDesc.get,
+      set: function (val) {
+        if (window.__ihvJsEnabled && isSnapshotViewIframe(this)) {
+          try {
+            this.sandbox.add("allow-scripts");
+          } catch (e) {}
+          try {
+            var curCsp = this.getAttribute("csp");
+            if (curCsp) {
+              origSetAttr.call(this, "csp", rewriteCspForJs(curCsp));
+            }
+          } catch (e) {}
+          attachDynamicAnnotationSync(this);
+          return srcdocDesc.set.call(this, rewriteSrcdocForJs(val));
+        }
+        return srcdocDesc.set.call(this, val);
+      },
+    });
+  }
+
+  // Wrap window.createReader to capture _internalReader and resolve per-item JS toggle
+  if (typeof window.createReader === "function") {
+    var origCreateReader = window.createReader;
+    window.createReader = function (options) {
+      try {
+        if (options && options.type === "snapshot") {
+          var url = options.data && options.data.url ? String(options.data.url) : "";
+          var m = url.match(/\\/items\\/([A-Z0-9]+)\\/?/i);
+          var key = m ? m[1] : null;
+          window.__ihvCurrentKey = key;
+          window.__ihvJsEnabled = resolveJsEnabled(key);
+        } else {
+          window.__ihvJsEnabled = false;
+        }
+      } catch (e) {}
+      var reader = origCreateReader.apply(this, arguments);
+      window.__ihvInternalReader = reader;
+      return reader;
+    };
+  }
+})();`;
+  }
+
+  function injectReaderPatchIntoDocument(doc) {
+    if (!doc || !doc.defaultView) return false;
+    const win = doc.defaultView;
+    const unwrapped = win.wrappedJSObject || win;
+    if (unwrapped.__ihvPatched) {
+      try {
+        if (typeof unwrapped.__ihvUpdateConfig === "function") {
+          unwrapped.__ihvUpdateConfig(
+            getDefaultJsEnabled(),
+            Components.utils.cloneInto(getJsOverrides(), win)
+          );
+        }
+      } catch (e) {
+        // ignore
+      }
+      return false;
+    }
+    const script = doc.createElement("script");
+    script.textContent = buildReaderPatchScript(
+      getDefaultJsEnabled(),
+      getJsOverrides()
+    );
+    (doc.head || doc.documentElement).appendChild(script);
+    script.remove();
+    return true;
+  }
+
+  function upgradeExistingSnapshotReaders() {
+    const readers = (Zotero.Reader && Zotero.Reader._readers) || [];
+    for (const reader of readers) {
+      try {
+        if (!reader || reader._type !== "snapshot") continue;
+        const rWin = reader._iframeWindow;
+        const rDoc = rWin && rWin.document;
+        if (!rDoc) continue;
+        const item = reader.itemID ? Zotero.Items.get(reader.itemID) : null;
+        const itemKey = item ? item.key : null;
+        const shouldEnable = isJsEnabledForKey(itemKey);
+        const freshlyInjected = injectReaderPatchIntoDocument(rDoc);
+        const unwrapped = rWin.wrappedJSObject || rWin;
+        if (typeof unwrapped.__ihvBindInternalReader === "function") {
+          unwrapped.__ihvBindInternalReader(
+            reader._internalReader,
+            itemKey,
+            shouldEnable
+          );
+        }
+        if (freshlyInjected && shouldEnable && typeof reader.reload === "function") {
+          reader.reload().catch((e) => Zotero.logError(e));
+        }
+      } catch (e) {
+        Zotero.logError(e);
+      }
+    }
+  }
+
+  async function toggleReaderJsMode(reader, btnEl) {
+    if (!reader || reader._type !== "snapshot") return;
+    const item = reader.itemID ? Zotero.Items.get(reader.itemID) : null;
+    const itemKey = item ? item.key : null;
+    const rWin = reader._iframeWindow;
+    const rDoc = rWin && rWin.document;
+    if (!rWin || !rDoc) return;
+
+    injectReaderPatchIntoDocument(rDoc);
+    const unwrapped = rWin.wrappedJSObject || rWin;
+    const currentlyEnabled = Boolean(unwrapped.__ihvJsEnabled);
+    const nextEnabled = !currentlyEnabled;
+
+    if (itemKey) {
+      setJsOverrideForKey(itemKey, nextEnabled);
+    }
+    if (typeof unwrapped.__ihvBindInternalReader === "function") {
+      unwrapped.__ihvBindInternalReader(reader._internalReader, itemKey, nextEnabled);
+    } else if (typeof unwrapped.__ihvSetJsEnabled === "function") {
+      unwrapped.__ihvSetJsEnabled(nextEnabled, itemKey);
+    }
+
+    if (btnEl) {
+      updateJsToggleButtonVisual(btnEl, nextEnabled);
+    }
+
+    if (typeof reader.reload === "function") {
+      await reader.reload();
+    }
+  }
+
+  function updateJsToggleButtonVisual(btn, enabled) {
+    if (!btn) return;
+    const isZh = isZhLocale();
+    btn.setAttribute("aria-pressed", enabled ? "true" : "false");
+    btn.textContent = enabled
+      ? isZh
+        ? "⚡ JS 已开"
+        : "⚡ JS On"
+      : isZh
+        ? "JS 已关"
+        : "JS Off";
+    btn.title = enabled
+      ? isZh
+        ? "当前已在原生阅读器中启用 JavaScript（保留全部原生高亮与批注，外联网络已隔离）。点击切换为静态快照模式。"
+        : "JavaScript is enabled inside Zotero's native reader (full annotations preserved, external network blocked). Click to switch to static snapshot mode."
+      : isZh
+        ? "当前为原生静态快照模式（脚本已禁用）。点击在原生阅读器中启用 JavaScript 交互。"
+        : "Static snapshot mode (scripts disabled). Click to enable interactive JavaScript inside Zotero's native reader.";
+    btn.style.background = enabled ? "var(--accent-blue, #2563eb)" : "";
+    btn.style.color = enabled ? "#ffffff" : "";
+    btn.style.borderColor = enabled ? "transparent" : "";
+  }
+
+  // =========================================================================
+  // 2. Single-Tab Sibling Attachment Switching (Zero Extra Tabs)
+  // =========================================================================
+
+  async function switchReaderToSiblingInPlace(reader, targetAttId) {
+    if (!reader || !targetAttId || reader.itemID === targetAttId) return;
+    const mainWin =
+      reader._window && reader._window.Zotero_Tabs
+        ? reader._window
+        : Zotero.getMainWindow();
+    const targetItem = await Zotero.Items.getAsync(targetAttId);
+    if (!targetItem || targetItem.deleted) return;
+
+    if (!mainWin || !mainWin.Zotero_Tabs) {
+      await Zotero.FileHandlers.open(targetItem);
+      return;
+    }
+
+    const tabs = mainWin.Zotero_Tabs;
+    const oldTabID = reader.tabID;
+
+    // Close any open compare pane on oldTabID first
+    if (oldTabID && compareSessions.has(oldTabID)) {
+      closeCompareSession(oldTabID);
+    }
+
+    // If target already has an open tab, just select it and close the old sibling tab
+    const existingTab = (tabs._tabs || []).find(
+      (t) => t.data && t.data.itemID === targetItem.id && t.id !== oldTabID
+    );
+    if (existingTab) {
+      tabs.select(existingTab.id);
+      if (oldTabID) {
+        try {
+          tabs.close(oldTabID);
+        } catch (e) {
+          Zotero.logError(e);
+        }
+      }
+      return;
+    }
+
+    // Open target right next to current tab, then close the old tab seamlessly
+    const oldIdx = (tabs._tabs || []).findIndex((t) => t.id === oldTabID);
+    if (targetItem.attachmentReaderType) {
+      await Zotero.Reader.open(targetItem.id, undefined, {
+        tabIndex: oldIdx >= 0 ? oldIdx + 1 : undefined,
+      });
+    } else {
+      await Zotero.FileHandlers.open(targetItem, { window: mainWin });
+    }
+
+    if (oldTabID) {
+      try {
+        tabs.close(oldTabID);
+      } catch (e) {
+        Zotero.logError(e);
+      }
+    }
+  }
+
+  // =========================================================================
+  // 3. Dual-Native-Reader Split-Screen Compare (Same-Item Siblings Only)
+  //    - Left pane: untouched primary native ReaderTab (zero reload!)
+  //    - Right pane: full EmbeddedCompareReader extends ReaderInstance
+  //      (supports native highlights, underlines, notes, left sidebar, & JS!)
+  //    - Symmetric: works equally starting from PDF or HTML; ⇄ swaps visually
+  // =========================================================================
+
+  let CachedEmbeddedCompareReaderClass = null;
+
+  function getEmbeddedCompareReaderClass(primaryReader) {
+    if (CachedEmbeddedCompareReaderClass) {
+      return CachedEmbeddedCompareReaderClass;
+    }
+    const readerTabProto = Object.getPrototypeOf(primaryReader);
+    const readerInstanceProto = Object.getPrototypeOf(readerTabProto);
+    const ReaderInstanceCtor = readerInstanceProto && readerInstanceProto.constructor;
+    if (typeof ReaderInstanceCtor !== "function") {
+      throw new Error("Could not resolve Zotero ReaderInstance base class");
+    }
+
+    class EmbeddedCompareReader extends ReaderInstanceCtor {
+      constructor(options) {
+        super(options);
+        this._ihvIsComparePane = true;
+        this._primaryTabID = options.primaryTabID;
+        this._window = options.window;
+        this._iframe = options.iframe;
+        this._popupset = options.popupset;
+        this._sidebarWidth = options.sidebarWidth || 220;
+        this._sidebarOpen = false;
+        this._contextPaneOpen = false;
+        this._bottomPlaceholderHeight = 0;
+        this._showContextPaneToggle = false;
+        this._onToggleSidebarCallback = () => {};
+        this._onChangeSidebarWidthCallback = () => {};
+        this._primaryReaderRef = options.primaryReader || null;
+
+        this._handleCompareLoad = (event) => {
+          try {
+            if (
+              this._iframe &&
+              this._iframe.contentWindow &&
+              this._iframe.contentWindow.document === event.target
+            ) {
+              this._window.removeEventListener(
+                "DOMContentLoaded",
+                this._handleCompareLoad
+              );
+              this._iframeWindow = this._iframe.contentWindow;
+              this._iframeWindow.addEventListener("error", (ev) =>
+                Zotero.logError(ev.error)
+              );
+              if (typeof this._wrapConsole === "function") {
+                this._wrapConsole();
+              }
+              if (typeof this._handleReaderTextboxContextMenuOpen === "function") {
+                this._iframe.addEventListener(
+                  "contextmenu",
+                  this._handleReaderTextboxContextMenuOpen
+                );
+              }
+            }
+          } catch (e) {
+            Zotero.logError(e);
+          }
+        };
+
+        this._window.addEventListener("DOMContentLoaded", this._handleCompareLoad);
+
+        // If browser already finished loading before listener was attached
+        try {
+          if (
+            this._iframe.contentWindow &&
+            this._iframe.contentDocument &&
+            this._iframe.contentDocument.readyState !== "loading" &&
+            String(this._iframe.contentDocument.URL || "").startsWith(READER_HTML_URI)
+          ) {
+            this._window.removeEventListener(
+              "DOMContentLoaded",
+              this._handleCompareLoad
+            );
+            this._iframeWindow = this._iframe.contentWindow;
+          }
+        } catch (e) {
+          // wait for DOMContentLoaded
+        }
+
+        this._open({ preview: false }).catch((e) => Zotero.logError(e));
+      }
+
+      updateTitle() {}
+      _setTitleValue() {}
+
+      _addToNote(annotations) {
+        try {
+          if (
+            this._primaryReaderRef &&
+            typeof this._primaryReaderRef._addToNote === "function"
+          ) {
+            const mapped = annotations.map((x) => ({
+              ...x,
+              attachmentItemID: this._item.id,
+            }));
+            if (!this._window.ZoteroContextPane) return;
+            const noteEditor = this._window.ZoteroContextPane.activeEditor;
+            if (!noteEditor) return;
+            const editorInstance = noteEditor.getCurrentInstance();
+            if (!editorInstance) return;
+            editorInstance.insertAnnotations(mapped);
+          }
+        } catch (e) {
+          Zotero.logError(e);
+        }
+      }
+
+      uninit() {
+        this._isTabClosed = true;
+        try {
+          if (this._window && this._handleCompareLoad) {
+            this._window.removeEventListener(
+              "DOMContentLoaded",
+              this._handleCompareLoad
+            );
+          }
+        } catch (e) {
+          // ignore
+        }
+        try {
+          if (this._blockingObserver) {
+            this._blockingObserver.dispose();
+            this._blockingObserver = null;
+          }
+        } catch (e) {
+          // ignore
+        }
+        super.uninit();
+      }
+    }
+
+    CachedEmbeddedCompareReaderClass = EmbeddedCompareReader;
+    return CachedEmbeddedCompareReaderClass;
+  }
+
+  function updateCompareButtonState(primaryReader, isOpen) {
     try {
-      const btn = hostDoc && hostDoc.getElementById("btn-sidebar");
+      const rDoc =
+        primaryReader &&
+        primaryReader._iframeWindow &&
+        primaryReader._iframeWindow.document;
+      if (!rDoc) return;
+      const btn = rDoc.querySelector(".ihv-btn-compare");
       if (btn) {
         btn.setAttribute("aria-pressed", isOpen ? "true" : "false");
+        btn.style.background = isOpen ? "var(--accent-blue, #2563eb)" : "";
+        btn.style.color = isOpen ? "#ffffff" : "";
+      }
+      // Hide sibling dropdown on the narrowed left pane while compare header is visible
+      const switcher = rDoc.querySelector(".ihv-att-switcher");
+      if (switcher) {
+        switcher.style.display = isOpen ? "none" : "";
       }
     } catch (e) {
       // ignore
     }
   }
 
-  function waitForPdfViewerReady(frame, timeoutMs) {
-    return new Promise((resolve, reject) => {
-      const deadline = Date.now() + (timeoutMs || 10000);
-      function check() {
-        try {
-          const cw = frame.contentWindow;
-          const unwrapped = cw && (cw.wrappedJSObject || cw);
-          if (
-            unwrapped &&
-            unwrapped.PDFViewerApplication &&
-            unwrapped.PDFViewerApplication.initializedPromise
-          ) {
-            resolve({ pdfWin: cw, pdfApp: unwrapped.PDFViewerApplication });
-            return;
-          }
-        } catch (e) {
-          // keep polling
-        }
-        if (Date.now() > deadline) {
-          reject(new Error("Timed out waiting for Zotero PDF.js viewer"));
-          return;
-        }
-        setTimeout(check, 50);
-      }
-      check();
-    });
+  function applyCompareLayout(session) {
+    if (!session) return;
+    const {
+      tabContainer,
+      primaryBrowser,
+      resizer,
+      comparePane,
+      orientation,
+      swapped,
+      ratio,
+    } = session;
+    const isVert = orientation === "vertical";
+
+    tabContainer.style.display = "flex";
+    tabContainer.style.flexDirection = isVert ? "column" : "row";
+    tabContainer.style.alignItems = "stretch";
+    tabContainer.style.overflow = "hidden";
+
+    const pct = Math.max(20, Math.min(80, ratio || 50));
+    primaryBrowser.style.minWidth = isVert ? "" : "240px";
+    primaryBrowser.style.minHeight = isVert ? "180px" : "";
+    primaryBrowser.style.order = swapped ? "3" : "1";
+    primaryBrowser.style.flex = swapped
+      ? "1 1 0%"
+      : `0 0 calc(${pct}% - 3px)`;
+
+    resizer.style.order = "2";
+    resizer.style.flex = "0 0 6px";
+    resizer.style.cursor = isVert ? "row-resize" : "col-resize";
+    resizer.style.background = "var(--fill-quinary, rgba(128,128,128,0.18))";
+    resizer.style.borderLeft = isVert ? "none" : "1px solid var(--material-panedivider, rgba(128,128,128,0.28))";
+    resizer.style.borderRight = isVert ? "none" : "1px solid var(--material-panedivider, rgba(128,128,128,0.28))";
+    resizer.style.borderTop = isVert ? "1px solid var(--material-panedivider, rgba(128,128,128,0.28))" : "none";
+    resizer.style.borderBottom = isVert ? "1px solid var(--material-panedivider, rgba(128,128,128,0.28))" : "none";
+
+    comparePane.style.order = swapped ? "1" : "3";
+    comparePane.style.flex = swapped
+      ? `0 0 calc(${pct}% - 3px)`
+      : "1 1 0%";
+    comparePane.style.minWidth = isVert ? "" : "240px";
+    comparePane.style.minHeight = isVert ? "180px" : "";
   }
 
-  function waitForHostReady(browser, timeoutMs) {
-    return new Promise((resolve, reject) => {
-      const deadline = Date.now() + (timeoutMs || 15000);
-      function check() {
-        try {
-          const cw = browser.contentWindow;
-          const cdoc = browser.contentDocument;
-          const unwrapped = cw && (cw.wrappedJSObject || cw);
-          if (
-            cw &&
-            cdoc &&
-            cdoc.readyState === "complete" &&
-            cdoc.getElementById("ihv-frame") &&
-            unwrapped &&
-            unwrapped.__ihvReady
-          ) {
-            resolve({ hostWin: cw, hostDoc: cdoc });
-            return;
-          }
-        } catch (e) {
-          // continue polling until ready
-        }
-        if (Date.now() > deadline) {
-          reject(new Error("Timed out waiting for Interactive HTML Viewer host"));
-          return;
-        }
-        setTimeout(check, 40);
-      }
-      check();
-    });
-  }
+  function mountCompareAttachmentInSession(session, compareAtt) {
+    if (!session || !compareAtt) return;
+    const { primaryReader, mainWin, compareBody, tabID } = session;
 
-  async function openNativeReader(attachment, options = {}) {
-    bypassNextHookForItemID = attachment.id;
-    try {
-      await Zotero.Reader.open(
-        attachment.id,
-        null,
-        Object.assign({ openInWindow: false }, options)
-      );
-    } finally {
-      setTimeout(() => {
-        if (bypassNextHookForItemID === attachment.id) {
-          bypassNextHookForItemID = null;
-        }
-      }, 500);
+    // Tear down any previous embedded compare reader cleanly
+    if (session.compareReader) {
+      try {
+        session.compareReader.uninit();
+      } catch (e) {
+        Zotero.logError(e);
+      }
+      session.compareReader = null;
     }
-  }
-
-  async function mountInteractiveViewer({ mainWin, id, container, attachment, filePath }) {
-    let cleanupFns = [];
-    const runCleanup = () => {
-      for (const fn of cleanupFns) {
-        try {
-          fn();
-        } catch (e) {
-          Zotero.logError(e);
-        }
-      }
-      cleanupFns = [];
-      activeTabCleanups.delete(id);
-      activeTabs.delete(id);
-    };
-    activeTabCleanups.set(id, runCleanup);
-
-    const tabEntry = mainWin.Zotero_Tabs._getTab(id).tab;
-    if (tabEntry) {
-      const prevOnClose = tabEntry.onClose;
-      tabEntry.onClose = () => {
-        runCleanup();
-        if (typeof prevOnClose === "function" && prevOnClose !== runCleanup) {
-          try {
-            prevOnClose();
-          } catch (e) {
-            Zotero.logError(e);
-          }
-        }
-      };
-    }
-
-    // Clear any stale children before mounting
-    while (container.firstChild) {
-      container.firstChild.remove();
+    while (compareBody.firstChild) {
+      compareBody.firstChild.remove();
     }
 
     const doc = mainWin.document;
-    // Matches Zotero's own reader.js chrome/resource <browser> container pattern
     const browser = doc.createXULElement("browser");
-    browser.setAttribute("class", "reader");
+    browser.setAttribute("class", "reader ihv-compare-browser");
     browser.setAttribute("flex", "1");
     browser.setAttribute("type", "content");
     browser.setAttribute("transparent", "true");
+    browser.style.cssText = "flex:1 1 0%;width:100%;height:100%;min-width:0;min-height:0;border:0;";
+    browser.setAttribute("src", READER_HTML_URI);
+    compareBody.appendChild(browser);
+
+    const popupset = doc.createXULElement("popupset");
+    compareBody.appendChild(popupset);
+
     browser.setAttribute("tooltip", "html-tooltip");
-    browser.setAttribute("src", HOST_URI);
-    browser.style.cssText = "flex: 1 1 auto; width: 100%; height: 100%; border: none;";
-    container.appendChild(browser);
 
-    const state = {
-      id,
-      mainWin,
-      container,
-      browser,
-      hostWin: null,
-      hostDoc: null,
-      primaryAttachment: attachment,
-      primaryFilePath: filePath,
-      compareAttachment: null,
-      compareOpen: false,
-      switchPrimary: null,
-      loadCompareTarget: null,
-    };
-    activeTabs.set(id, state);
+    const EmbeddedCompareReader = getEmbeddedCompareReaderClass(primaryReader);
+    const compareReader = new EmbeddedCompareReader({
+      item: compareAtt,
+      iframe: browser,
+      window: mainWin,
+      popupset,
+      primaryTabID: tabID,
+      primaryReader,
+      sidebarWidth: 220,
+    });
 
-    const loadPrimaryFromDisk = async (hostDoc) => {
-      const htmlStr = await Zotero.File.getContentsAsync(state.primaryFilePath);
-      const frame = hostDoc.getElementById("ihv-frame");
-      if (frame) {
-        frame.setAttribute("srcdoc", htmlStr);
-      }
-      updateAttachmentControls(hostDoc, state.primaryAttachment, state.compareAttachment);
-    };
+    session.compareAttachment = compareAtt;
+    session.compareReader = compareReader;
 
-    const setCompareStatus = (hostDoc, message) => {
-      const el = hostDoc && hostDoc.getElementById("compare-status");
-      if (!el) return;
-      if (message) {
-        el.textContent = message;
-        el.hidden = false;
-      } else {
-        el.hidden = true;
-      }
-    };
-
-    const loadCompareTarget = async (targetAttachment, opts = {}) => {
-      const hostDoc = state.hostDoc;
-      if (!hostDoc || !targetAttachment) return;
-
-      // Enforce strictly same-parent sibling attachment comparison
-      const primaryParentID = state.primaryAttachment && state.primaryAttachment.parentItemID;
-      if (
-        !primaryParentID ||
-        targetAttachment.parentItemID !== primaryParentID ||
-        targetAttachment.id === state.primaryAttachment.id
-      ) {
-        return;
-      }
-
-      const stage = hostDoc.getElementById("ihv-stage");
-      const btnCompare = hostDoc.getElementById("btn-compare");
-      const compareFrame = hostDoc.getElementById("ihv-compare-frame");
-      const btnSwap = hostDoc.getElementById("btn-compare-swap");
-
-      state.compareOpen = true;
-      state.compareAttachment = targetAttachment;
-      if (stage) {
-        stage.classList.add("is-split");
-        if (typeof opts.compareOnLeft === "boolean") {
-          stage.classList.toggle("is-swapped", opts.compareOnLeft);
-        }
-      }
-      if (btnCompare) btnCompare.setAttribute("aria-pressed", "true");
-      if (btnSwap) btnSwap.disabled = false;
-      updateAttachmentControls(hostDoc, state.primaryAttachment, state.compareAttachment);
-
-      const isZh = isZhLocale();
-      setCompareStatus(hostDoc, isZh ? "正在加载对比附件…" : "Loading sibling attachment…");
-
-      try {
-        const targetPath = await targetAttachment.getFilePathAsync();
-        if (!targetPath || !Zotero.File.pathToFile(targetPath).exists()) {
-          setCompareStatus(
-            hostDoc,
-            isZh
-              ? "未找到该附件的本地文件（可能尚未从云端下载）。"
-              : "Local attachment file not found (it may not be downloaded yet)."
-          );
-          return;
-        }
-
-        if (isHtmlAttachment(targetAttachment)) {
-          const htmlStr = await Zotero.File.getContentsAsync(targetPath);
-          compareFrame.removeAttribute("src");
-          compareFrame.setAttribute("srcdoc", htmlStr);
-          setCompareStatus(hostDoc, null);
-        } else if (isPdfAttachment(targetAttachment)) {
-          const bytes = await mainWin.IOUtils.read(targetPath);
-          compareFrame.removeAttribute("srcdoc");
-          compareFrame.setAttribute("src", PDFJS_VIEWER_URI);
-          const { pdfWin, pdfApp } = await waitForPdfViewerReady(compareFrame, 12000);
-          await pdfApp.initializedPromise;
-          const openArgs = mainWin.Cu.cloneInto({ data: bytes }, pdfWin);
-          await pdfApp.open(openArgs);
-          setCompareStatus(hostDoc, null);
-        } else {
-          setCompareStatus(
-            hostDoc,
-            isZh
-              ? "对比分屏仅支持同文献下的 HTML 或 PDF 附件。"
-              : "Compare view supports HTML and PDF sibling attachments."
-          );
-        }
-      } catch (e) {
-        Zotero.logError(e);
-        setCompareStatus(
-          hostDoc,
-          (isZh ? "加载对比附件失败：" : "Failed to load attachment: ") + String(e)
-        );
-      }
-    };
-
-    const switchPrimary = async (newAttachment) => {
-      if (!newAttachment || !isHtmlAttachment(newAttachment)) return false;
-      const newFilePath = await newAttachment.getFilePathAsync();
-      if (!newFilePath || !Zotero.File.pathToFile(newFilePath).exists()) {
-        mainWin.alert(
-          isZhLocale()
-            ? "未找到本地 HTML 附件文件（可能尚未从云端下载）。"
-            : "Local HTML attachment file not found (it may not be downloaded yet)."
-        );
-        return false;
-      }
-
-      const oldPrimary = state.primaryAttachment;
-      const shouldAutoSwapCompare =
-        state.compareOpen &&
-        state.compareAttachment &&
-        state.compareAttachment.id === newAttachment.id &&
-        oldPrimary &&
-        oldPrimary.id !== newAttachment.id;
-
-      state.primaryAttachment = newAttachment;
-      state.primaryFilePath = newFilePath;
-
-      const tabObj = mainWin.Zotero_Tabs._getTab(id).tab;
-      if (tabObj) {
-        tabObj.data = Object.assign({}, tabObj.data, {
-          itemID: newAttachment.id,
-          parentItemID: newAttachment.parentItemID || null,
-          filePath: newFilePath,
-        });
-      }
-
-      if (state.hostDoc) {
-        await loadPrimaryFromDisk(state.hostDoc);
-      }
-
-      await mainWin.Zotero_Tabs.rename(id);
-
-      if (shouldAutoSwapCompare) {
-        await loadCompareTarget(oldPrimary);
-      }
-      return true;
-    };
-
-    state.switchPrimary = switchPrimary;
-    state.loadCompareTarget = loadCompareTarget;
-
-    try {
-      const { hostWin, hostDoc } = await waitForHostReady(browser, 15000);
-      state.hostWin = hostWin;
-      state.hostDoc = hostDoc;
-
-      const chk = hostDoc.getElementById("chk-default-html");
-      if (chk) {
-        chk.checked = getDefaultForHtml();
-      }
-      updateAttachmentControls(hostDoc, state.primaryAttachment, state.compareAttachment);
-      syncSidebarButtonState(
-        hostDoc,
-        Boolean(mainWin.ZoteroContextPane && !mainWin.ZoteroContextPane.collapsed)
-      );
-
-      const onHostAction = (ev) => {
-        try {
-          let detail = ev && ev.detail;
-          if (typeof detail === "string") {
-            detail = JSON.parse(detail);
-          } else if (detail && detail.wrappedJSObject) {
-            detail = detail.wrappedJSObject;
-          }
-          if (!detail || !detail.action) return;
-          switch (detail.action) {
-            case "reload":
-              loadPrimaryFromDisk(hostDoc).catch((e) => Zotero.logError(e));
-              if (state.compareOpen && state.compareAttachment) {
-                loadCompareTarget(state.compareAttachment).catch((e) => Zotero.logError(e));
-              }
-              break;
-            case "setZoom":
-              if (typeof detail.zoom === "number") {
-                browser.fullZoom = detail.zoom;
-              }
-              break;
-            case "openNative":
-              openNativeReader(state.primaryAttachment).catch((e) => Zotero.logError(e));
-              break;
-            case "openExternalFile": {
-              const curFile = Zotero.File.pathToFile(state.primaryFilePath);
-              try {
-                Zotero.launchFile(state.primaryFilePath);
-              } catch (e) {
-                Zotero.launchURL(Services.io.newFileURI(curFile).spec);
-              }
-              break;
-            }
-            case "openExternalUrl":
-              if (typeof detail.url === "string" && /^https?:\/\//i.test(detail.url)) {
-                Zotero.launchURL(detail.url);
-              }
-              break;
-            case "setDefaultForHtml":
-              setDefaultForHtml(Boolean(detail.enabled));
-              break;
-            case "switchAttachment":
-              if (detail.itemID) {
-                handleSiblingSwitch(state, detail.itemID).catch((e) => Zotero.logError(e));
-              }
-              break;
-            case "toggleContextPane":
-              if (
-                mainWin.ZoteroContextPane &&
-                typeof mainWin.ZoteroContextPane.togglePane === "function"
-              ) {
-                mainWin.ZoteroContextPane.togglePane();
-                syncSidebarButtonState(hostDoc, !mainWin.ZoteroContextPane.collapsed);
-              }
-              break;
-            case "compareOpened": {
-              state.compareOpen = true;
-              const candidates = getComparableSiblingAttachments(state.primaryAttachment);
-              const existingStillValid =
-                state.compareAttachment &&
-                candidates.some((c) => c.id === state.compareAttachment.id);
-              const nextTarget = existingStillValid
-                ? state.compareAttachment
-                : candidates[0] && candidates[0].item;
-              if (nextTarget) {
-                loadCompareTarget(nextTarget).catch((e) => Zotero.logError(e));
-              }
-              break;
-            }
-            case "compareClosed":
-              state.compareOpen = false;
-              break;
-            case "selectCompareTarget":
-              if (detail.itemID) {
-                Zotero.Items.getAsync(detail.itemID)
-                  .then((targetItem) => {
-                    if (targetItem) {
-                      return loadCompareTarget(targetItem);
-                    }
-                  })
-                  .catch((e) => Zotero.logError(e));
-              }
-              break;
-            case "swapCompare":
-              // Visual swap (.is-swapped) already toggled cleanly in host.html for both HTML & PDF!
-              break;
-          }
-        } catch (e) {
-          Zotero.logError(e);
-        }
-      };
-      // wantsUntrusted=true is required in Gecko for chrome listeners receiving content CustomEvents
-      hostWin.addEventListener("ihv-action", onHostAction, false, true);
-      cleanupFns.push(() => {
-        try {
-          hostWin.removeEventListener("ihv-action", onHostAction, false);
-        } catch (e) {
-          // ignore during teardown
-        }
-      });
-
-      const onTabSelectChange = (ev) => {
-        if (ev && ev.detail && ev.detail.selected) {
-          updateAttachmentControls(hostDoc, state.primaryAttachment, state.compareAttachment);
-          syncSidebarButtonState(
-            hostDoc,
-            Boolean(mainWin.ZoteroContextPane && !mainWin.ZoteroContextPane.collapsed)
-          );
-        }
-      };
-      container.addEventListener("tab-selection-change", onTabSelectChange);
-      cleanupFns.push(() => {
-        try {
-          container.removeEventListener("tab-selection-change", onTabSelectChange);
-        } catch (e) {
-          // ignore
-        }
-      });
-
-      const onContextPaneToggle = (ev) => {
-        syncSidebarButtonState(hostDoc, Boolean(ev && ev.detail && ev.detail.open));
-      };
-      container.addEventListener("tab-context-pane-toggle", onContextPaneToggle);
-      cleanupFns.push(() => {
-        try {
-          container.removeEventListener("tab-context-pane-toggle", onContextPaneToggle);
-        } catch (e) {
-          // ignore
-        }
-      });
-
-      await loadPrimaryFromDisk(hostDoc);
-
-      // Forward Cmd+F / Cmd+R from main Zotero window when this tab is active
-      const onKeyDown = (e) => {
-        if (mainWin.Zotero_Tabs.selectedID !== id) return;
-        const accel = Zotero.isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-        if (!accel || e.altKey) return;
-        const k = (e.key || "").toLowerCase();
-        if (k === "f") {
-          e.preventDefault();
-          e.stopPropagation();
-          const fi = hostDoc.getElementById("find-input");
-          if (fi) {
-            fi.focus();
-            fi.select();
-          }
-        } else if (k === "r") {
-          e.preventDefault();
-          e.stopPropagation();
-          loadPrimaryFromDisk(hostDoc).catch((err) => Zotero.logError(err));
-        }
-      };
-      mainWin.addEventListener("keydown", onKeyDown, true);
-      cleanupFns.push(() => mainWin.removeEventListener("keydown", onKeyDown, true));
-    } catch (e) {
-      Zotero.logError(e);
+    if (session.selectEl) {
+      session.selectEl.value = String(compareAtt.id);
     }
   }
 
-  async function handleSiblingSwitch(state, targetItemID) {
-    const target = await Zotero.Items.getAsync(targetItemID);
-    if (!target || !target.isAttachment()) return;
+  function openCompareSession(primaryReader, compareAtt, opts) {
+    if (!primaryReader || !primaryReader.tabID || !primaryReader._tabContainer) {
+      return;
+    }
+    const tabID = primaryReader.tabID;
+    const mainWin = primaryReader._window || Zotero.getMainWindow();
+    const primaryAtt = Zotero.Items.get(primaryReader.itemID);
+    if (!primaryAtt || !mainWin) return;
 
-    // HTML -> HTML of the same item: swap in-place inside the same tab!
-    if (isHtmlAttachment(target)) {
-      await state.switchPrimary(target);
+    const chosenCompare = compareAtt || pickDefaultCompareSibling(primaryAtt);
+    if (!chosenCompare) return;
+
+    // If session already open on this tab, just switch compare attachment or swap
+    if (compareSessions.has(tabID)) {
+      const existing = compareSessions.get(tabID);
+      if (existing.compareAttachment && existing.compareAttachment.id !== chosenCompare.id) {
+        mountCompareAttachmentInSession(existing, chosenCompare);
+      }
+      if (opts && typeof opts.swapped === "boolean") {
+        existing.swapped = opts.swapped;
+        applyCompareLayout(existing);
+      }
       return;
     }
 
-    const mainWin = state.mainWin;
-    const tabs = mainWin.Zotero_Tabs;
+    const tabContainer = primaryReader._tabContainer;
+    const primaryBrowser = primaryReader._iframe;
+    if (!tabContainer || !primaryBrowser) return;
 
-    // Non-HTML (PDF/EPUB/URL): if already open in a reader tab, switch to it
-    const existingTab = (tabs._tabs || []).find(
-      (t) => t.data && t.data.itemID === target.id
-    );
-    if (existingTab) {
-      tabs.select(existingTab.id);
-      return;
-    }
-
-    if (target.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) {
-      mainWin.ZoteroPane.viewAttachment(target.id);
-      return;
-    }
-
-    // If compare pane is NOT active, replace this tab at the same index so we don't spawn extra tabs
-    if (!state.compareOpen) {
-      const { tabIndex } = tabs._getTab(state.id);
-      await openNativeReader(target, {
-        tabIndex: tabIndex > 0 ? tabIndex : undefined,
-      });
-      tabs.close(state.id);
-    } else {
-      await openNativeReader(target);
-    }
-  }
-
-  async function openInteractiveTab(attachment, win, options = {}) {
-    const mainWin = win || Zotero.getMainWindow();
-    if (!mainWin || !mainWin.Zotero_Tabs) {
-      return;
-    }
-
-    registerTabSupport(mainWin);
-
+    const doc = mainWin.document;
     const isZh = isZhLocale();
-    const filePath = await attachment.getFilePathAsync();
-    if (!filePath) {
-      mainWin.alert(
-        isZh
-          ? "未找到本地 HTML 附件文件（可能尚未从云端下载）。"
-          : "Local HTML attachment file not found (it may not be downloaded yet)."
-      );
-      return;
+
+    // Save original inline styles to restore cleanly on close
+    const savedStyles = {
+      containerDisplay: tabContainer.style.display,
+      containerFlexDirection: tabContainer.style.flexDirection,
+      containerAlignItems: tabContainer.style.alignItems,
+      containerOverflow: tabContainer.style.overflow,
+      primaryOrder: primaryBrowser.style.order,
+      primaryFlex: primaryBrowser.style.flex,
+      primaryMinWidth: primaryBrowser.style.minWidth,
+      primaryMinHeight: primaryBrowser.style.minHeight,
+    };
+
+    const resizer = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+    resizer.className = "ihv-compare-resizer";
+    resizer.title = isZh
+      ? "拖动调整分屏比例（双击恢复 50/50）"
+      : "Drag to resize split (double-click to reset 50/50)";
+
+    const comparePane = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+    comparePane.className = "ihv-compare-pane";
+    comparePane.style.cssText =
+      "display:flex;flex-direction:column;overflow:hidden;min-width:0;min-height:0;background:var(--material-background, #ffffff);";
+
+    // Slim native-styled compare header strip
+    const header = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+    header.className = "ihv-compare-header";
+    header.style.cssText =
+      "display:flex;align-items:center;gap:6px;height:30px;padding:0 8px;flex:0 0 auto;border-bottom:1px solid var(--material-panedivider, rgba(128,128,128,0.28));background:var(--material-toolbar, #f5f5f7);color:var(--fill-primary, #1f2328);font-size:12px;";
+
+    const badge = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+    badge.textContent = isZh ? "◫ 对比阅读" : "◫ Compare";
+    badge.style.cssText =
+      "font-weight:600;font-size:11.5px;white-space:nowrap;opacity:0.85;";
+    header.appendChild(badge);
+
+    const selectEl = doc.createElementNS("http://www.w3.org/1999/xhtml", "select");
+    selectEl.className = "ihv-compare-select";
+    selectEl.style.cssText =
+      "flex:1 1 auto;min-width:100px;max-width:340px;height:22px;font-size:11.5px;border-radius:4px;border:1px solid var(--material-panedivider, rgba(128,128,128,0.35));background:var(--material-background, #ffffff);color:inherit;padding:0 6px;";
+    const comparableSiblings = getComparableSiblingAttachments(primaryAtt);
+    for (const s of comparableSiblings) {
+      const opt = doc.createElementNS("http://www.w3.org/1999/xhtml", "option");
+      opt.value = String(s.id);
+      opt.textContent = `[${s.kind}] ${s.title}`;
+      if (s.id === chosenCompare.id) opt.selected = true;
+      selectEl.appendChild(opt);
     }
+    header.appendChild(selectEl);
 
-    const nsFile = Zotero.File.pathToFile(filePath);
-    if (!nsFile.exists()) {
-      mainWin.alert(
-        (isZh ? "本地 HTML 文件不存在：\n" : "Local HTML file does not exist:\n") +
-          filePath
-      );
-      return;
-    }
+    const spacer = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+    spacer.style.cssText = "flex:1 1 auto;";
+    header.appendChild(spacer);
 
-    const tabs = mainWin.Zotero_Tabs;
-
-    if (!options.allowDuplicate) {
-      // 1. Reuse existing interactive tab if already open for this exact attachment
-      const exactMatch = (tabs._tabs || []).find((t) => {
-        const parsed = tabs.parseTabType(t.type);
-        return (
-          parsed.tabContentType === TAB_TYPE &&
-          t.data &&
-          t.data.itemID === attachment.id
-        );
+    const makeHdrBtn = (label, titleText, onClick) => {
+      const btn = doc.createElementNS("http://www.w3.org/1999/xhtml", "button");
+      btn.type = "button";
+      btn.textContent = label;
+      btn.title = titleText;
+      btn.style.cssText =
+        "min-width:24px;height:22px;padding:0 6px;font-size:13px;line-height:1;border-radius:4px;border:1px solid var(--material-panedivider, rgba(128,128,128,0.32));background:var(--material-background, #ffffff);color:inherit;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;";
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onClick();
       });
-      if (exactMatch) {
-        if (!exactMatch.title) {
-          tabs.rename(exactMatch.id);
-        }
-        tabs.select(exactMatch.id);
-        if (options.compareAttachment) {
-          const ctrl = activeTabs.get(exactMatch.id);
-          if (ctrl && typeof ctrl.loadCompareTarget === "function") {
-            await ctrl.loadCompareTarget(options.compareAttachment, {
-              compareOnLeft: Boolean(options.compareOnLeft),
-            });
-          }
-        }
-        return;
-      }
-
-      // 2. Reuse existing interactive tab of the SAME parent item in-place (zero new tab!)
-      if (attachment.parentItemID) {
-        const siblingTab = (tabs._tabs || []).find((t) => {
-          const parsed = tabs.parseTabType(t.type);
-          if (parsed.tabContentType !== TAB_TYPE || !t.data) return false;
-          if (t.data.parentItemID === attachment.parentItemID) return true;
-          const otherItem = t.data.itemID ? Zotero.Items.get(t.data.itemID) : null;
-          return Boolean(otherItem && otherItem.parentItemID === attachment.parentItemID);
-        });
-        if (siblingTab) {
-          const ctrl = activeTabs.get(siblingTab.id);
-          if (ctrl && typeof ctrl.switchPrimary === "function") {
-            await ctrl.switchPrimary(attachment);
-            tabs.select(siblingTab.id);
-            if (options.compareAttachment && typeof ctrl.loadCompareTarget === "function") {
-              await ctrl.loadCompareTarget(options.compareAttachment, {
-                compareOnLeft: Boolean(options.compareOnLeft),
-              });
-            }
-            return;
-          }
-        }
-      }
-    }
-
-    // 3. If currently on a native reader tab of the SAME parent item, replace it at the same index
-    let replaceReaderTabID = null;
-    let replaceIndex = options.tabIndex;
-    if (
-      !options.allowDuplicate &&
-      !options.keepNativeTab &&
-      attachment.parentItemID
-    ) {
-      const currentTab = tabs._getTab(tabs.selectedID);
-      if (currentTab && currentTab.tab) {
-        const parsed = tabs.parseTabType(currentTab.tab.type);
-        if (
-          parsed.tabContentType === "reader" &&
-          currentTab.tab.data &&
-          currentTab.tab.data.itemID
-        ) {
-          const curAtt = Zotero.Items.get(currentTab.tab.data.itemID);
-          if (curAtt && curAtt.parentItemID === attachment.parentItemID) {
-            replaceReaderTabID = currentTab.tab.id;
-            replaceIndex = currentTab.tabIndex;
-          }
-        }
-      }
-    }
-
-    const tabTitle = await computeTabTitle(attachment);
-    const tabId = `ihv-${attachment.id}-${Date.now()}`;
-
-    const addOpts = {
-      id: tabId,
-      type: TAB_TYPE,
-      title: tabTitle,
-      data: {
-        itemID: attachment.id,
-        parentItemID: attachment.parentItemID || null,
-        filePath,
-      },
-      select: !options.openInBackground,
-      onClose: () => {
-        const cleanup = activeTabCleanups.get(tabId);
-        if (cleanup) cleanup();
-      },
+      return btn;
     };
-    if (Number.isInteger(replaceIndex) && replaceIndex > 0) {
-      addOpts.index = replaceIndex;
-    }
 
-    const { id, container } = tabs.add(addOpts);
-    if (replaceReaderTabID) {
-      try {
-        tabs.close(replaceReaderTabID);
-      } catch (e) {
-        Zotero.logError(e);
-      }
-    }
-    await mountInteractiveViewer({ mainWin, id, container, attachment, filePath });
-    if (options.compareAttachment) {
-      const ctrl = activeTabs.get(id);
-      if (ctrl && typeof ctrl.loadCompareTarget === "function") {
-        await ctrl.loadCompareTarget(options.compareAttachment, {
-          compareOnLeft: Boolean(options.compareOnLeft),
-        });
-      }
-    }
-  }
+    const session = {
+      tabID,
+      mainWin,
+      primaryReader,
+      tabContainer,
+      primaryBrowser,
+      resizer,
+      comparePane,
+      compareBody: null,
+      selectEl,
+      compareAttachment: null,
+      compareReader: null,
+      orientation: "horizontal",
+      swapped: Boolean(opts && opts.swapped),
+      ratio: 50,
+      savedStyles,
+    };
 
-  function registerTabSupport(win) {
-    if (!win || !win.Zotero_Tabs) return;
-    const tabs = win.Zotero_Tabs;
+    const btnSwap = makeHdrBtn(
+      "⇄",
+      isZh ? "左右/上下位置互换（不重载）" : "Swap panes (zero reload)",
+      () => {
+        session.swapped = !session.swapped;
+        applyCompareLayout(session);
+      }
+    );
+    header.appendChild(btnSwap);
 
-    if (
-      Array.isArray(tabs._hasContextPaneTypes) &&
-      !tabs._hasContextPaneTypes.includes(TAB_TYPE)
-    ) {
-      tabs._hasContextPaneTypes.push(TAB_TYPE);
-    }
-    if (
-      Array.isArray(tabs._hasNoteContextTypes) &&
-      !tabs._hasNoteContextTypes.includes(TAB_TYPE)
-    ) {
-      tabs._hasNoteContextTypes.push(TAB_TYPE);
-    }
+    const btnOrient = makeHdrBtn(
+      "⬓",
+      isZh ? "切换左右 / 上下分屏" : "Toggle horizontal / vertical split",
+      () => {
+        session.orientation =
+          session.orientation === "horizontal" ? "vertical" : "horizontal";
+        applyCompareLayout(session);
+      }
+    );
+    header.appendChild(btnOrient);
 
-    if (tabs.tabHooks) {
-      if (tabs.tabHooks.getTitle) {
-        tabs.tabHooks.getTitle[TAB_TYPE] = async (tab) => {
-          const itemID = tab && tab.data && tab.data.itemID;
-          const item = itemID ? Zotero.Items.get(itemID) : null;
-          return computeTabTitle(item, tab && tab.title);
-        };
-      }
-      if (tabs.tabHooks.refocus) {
-        tabs.tabHooks.refocus[TAB_TYPE] = async (tab) => {
-          try {
-            const container = win.document.getElementById(tab.id);
-            const browser = container && container.querySelector("browser.reader");
-            if (browser) {
-              browser.focus();
-            }
-          } catch (e) {
-            // ignore
-          }
-        };
-      }
-      if (tabs.tabHooks.duplicate) {
-        tabs.tabHooks.duplicate[TAB_TYPE] = async (tab, tabIndex) => {
-          const itemID = tab && tab.data && tab.data.itemID;
-          if (!itemID) return;
-          const item = await Zotero.Items.getAsync(itemID);
-          if (item) {
-            await openInteractiveTab(item, win, {
-              allowDuplicate: true,
-              tabIndex: tabIndex + 1,
-            });
-          }
-        };
-      }
-      if (tabs.tabHooks.undoClose) {
-        tabs.tabHooks.undoClose[TAB_TYPE] = async (tab) => {
-          const itemID = tab && tab.data && tab.data.itemID;
-          if (!itemID || !Zotero.Items.exists(itemID)) return false;
-          const item = await Zotero.Items.getAsync(itemID);
-          if (!item) return false;
-          await openInteractiveTab(item, win, {
-            allowDuplicate: true,
-            tabIndex: tab.index,
-            openInBackground: true,
-          });
-          return true;
-        };
-      }
-      if (tabs.tabHooks.load) {
-        tabs.tabHooks.load[TAB_TYPE] = async (tab) => {
-          const itemID = tab && tab.data && tab.data.itemID;
-          if (!itemID) return;
-          const item = await Zotero.Items.getAsync(itemID);
-          if (!item) return;
-          const filePath =
-            (tab.data && tab.data.filePath) || (await item.getFilePathAsync());
-          if (!filePath || !Zotero.File.pathToFile(filePath).exists()) return;
-          const container = win.document.getElementById(tab.id);
-          if (!container) return;
-          await mountInteractiveViewer({
-            mainWin: win,
-            id: tab.id,
-            container,
-            attachment: item,
-            filePath,
-          });
-          if (!tab.title) {
-            tabs.rename(tab.id);
-          }
-        };
-      }
-      if (tabs.tabHooks.restoreState) {
-        tabs.tabHooks.restoreState[TAB_TYPE] = async (tab, tabIndex) => {
-          const itemID = tab && tab.data && tab.data.itemID;
-          if (itemID && Zotero.Items.exists(itemID)) {
-            const title = (tab.title || "").replace(/[\u0000-\u001F\u007F-\u009F]/g, "");
-            tabs.add({
-              type: `${TAB_TYPE}-unloaded`,
-              title,
-              index: tabIndex,
-              data: tab.data,
-              select: tab.selected,
-            });
-            return { itemID };
-          }
-          return { itemID: null };
-        };
-      }
-    }
+    const btnClose = makeHdrBtn(
+      "✕",
+      isZh ? "关闭对比分屏" : "Close compare split",
+      () => closeCompareSession(tabID)
+    );
+    header.appendChild(btnClose);
 
-    if (!originalGetStateMap.has(win) && typeof tabs.getState === "function") {
-      const origGetState = tabs.getState;
-      originalGetStateMap.set(win, origGetState);
-      tabs.getState = function () {
-        const state = origGetState.apply(this, arguments);
-        if (!Array.isArray(state)) return state;
-        return state.filter((t) => {
-          if (!t || typeof t.type !== "string") return true;
-          return tabs.parseTabType(t.type).tabContentType !== TAB_TYPE;
-        });
+    comparePane.appendChild(header);
+
+    const compareBody = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+    compareBody.className = "ihv-compare-body";
+    compareBody.style.cssText =
+      "display:flex;flex:1 1 0%;min-width:0;min-height:0;overflow:hidden;position:relative;";
+    comparePane.appendChild(compareBody);
+    session.compareBody = compareBody;
+
+    selectEl.addEventListener("change", async () => {
+      const targetId = Number(selectEl.value);
+      if (!targetId) return;
+      const att = await Zotero.Items.getAsync(targetId);
+      if (att && !att.deleted) {
+        mountCompareAttachmentInSession(session, att);
+      }
+    });
+
+    // Drag-to-resize splitter (with pointer overlay so iframes don't swallow mousemove)
+    resizer.addEventListener("dblclick", () => {
+      session.ratio = 50;
+      applyCompareLayout(session);
+    });
+
+    resizer.addEventListener("mousedown", (downEv) => {
+      if (downEv.button !== 0) return;
+      downEv.preventDefault();
+      const isVert = session.orientation === "vertical";
+      const rect = tabContainer.getBoundingClientRect();
+      const total = isVert ? rect.height : rect.width;
+      if (!total) return;
+
+      // Temporary drag shield above both browsers so pointer moves stay smooth
+      const shield = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+      shield.style.cssText = `position:fixed;inset:0;z-index:99999;cursor:${
+        isVert ? "row-resize" : "col-resize"
+      };`;
+      doc.documentElement.appendChild(shield);
+
+      const onMove = (moveEv) => {
+        const pos = isVert
+          ? moveEv.clientY - rect.top
+          : moveEv.clientX - rect.left;
+        session.ratio = Math.max(20, Math.min(80, (pos / total) * 100));
+        applyCompareLayout(session);
       };
-    }
+      const onUp = () => {
+        mainWin.removeEventListener("mousemove", onMove, true);
+        mainWin.removeEventListener("mouseup", onUp, true);
+        shield.remove();
+      };
+      mainWin.addEventListener("mousemove", onMove, true);
+      mainWin.addEventListener("mouseup", onUp, true);
+    });
 
-    registeredWindows.add(win);
+    tabContainer.appendChild(resizer);
+    tabContainer.appendChild(comparePane);
+    compareSessions.set(tabID, session);
 
-    if (Array.isArray(tabs._tabs)) {
-      for (const tab of tabs._tabs) {
-        const parsed = tabs.parseTabType(tab.type);
-        if (parsed.tabContentType === TAB_TYPE && !tab.title) {
-          tabs.rename(tab.id);
-        }
-      }
-    }
+    applyCompareLayout(session);
+    updateCompareButtonState(primaryReader, true);
+    mountCompareAttachmentInSession(session, chosenCompare);
   }
 
-  function unregisterTabSupport(win) {
-    if (!win || !win.Zotero_Tabs) return;
-    const tabs = win.Zotero_Tabs;
+  function closeCompareSession(tabID) {
+    const session = compareSessions.get(tabID);
+    if (!session) return;
+    compareSessions.delete(tabID);
 
-    for (const arr of [tabs._hasContextPaneTypes, tabs._hasNoteContextTypes]) {
-      if (Array.isArray(arr)) {
-        const idx = arr.indexOf(TAB_TYPE);
-        if (idx !== -1) arr.splice(idx, 1);
-      }
-    }
-    if (tabs.tabHooks) {
-      for (const hookName of [
-        "getTitle",
-        "refocus",
-        "duplicate",
-        "undoClose",
-        "load",
-        "restoreState",
-      ]) {
-        if (tabs.tabHooks[hookName] && TAB_TYPE in tabs.tabHooks[hookName]) {
-          delete tabs.tabHooks[hookName][TAB_TYPE];
-        }
-      }
-    }
-    if (originalGetStateMap.has(win)) {
-      tabs.getState = originalGetStateMap.get(win);
-      originalGetStateMap.delete(win);
-    }
-    registeredWindows.delete(win);
-  }
-
-  function installDoubleClickHook() {
-    if (
-      originalFileHandlersOpen ||
-      !Zotero.FileHandlers ||
-      typeof Zotero.FileHandlers.open !== "function"
-    ) {
-      return;
-    }
-    originalFileHandlersOpen = Zotero.FileHandlers.open;
-    Zotero.FileHandlers.open = async function (item, params) {
+    if (session.compareReader) {
       try {
-        const mainWin = (params && params.window) || Zotero.getMainWindow();
-        if (
-          item &&
-          isHtmlAttachment(item) &&
-          getDefaultForHtml() &&
-          bypassNextHookForItemID !== item.id &&
-          !(params && params.openInWindow)
-        ) {
-          const readerType = item.attachmentReaderType;
-          const externalHandler = readerType
-            ? Zotero.Prefs.get(`fileHandler.${readerType}`)
-            : null;
-          if (!externalHandler) {
-            await openInteractiveTab(item, mainWin);
-            return true;
-          }
-        }
-
-        // If opening a non-HTML sibling (e.g. PDF) while viewing our interactivehtml tab of the SAME parent item
-        // (and compare pane is NOT open), replace our tab cleanly so we don't accumulate extra tabs
-        if (
-          item &&
-          !isHtmlAttachment(item) &&
-          item.parentItemID &&
-          bypassNextHookForItemID !== item.id &&
-          !(params && params.openInWindow) &&
-          mainWin &&
-          mainWin.Zotero_Tabs
-        ) {
-          const curId = mainWin.Zotero_Tabs.selectedID;
-          const ctrl = activeTabs.get(curId);
-          if (
-            ctrl &&
-            !ctrl.compareOpen &&
-            ctrl.primaryAttachment &&
-            ctrl.primaryAttachment.parentItemID === item.parentItemID
-          ) {
-            const existingOther = (mainWin.Zotero_Tabs._tabs || []).find(
-              (t) => t.data && t.data.itemID === item.id
-            );
-            if (!existingOther) {
-              const res = await originalFileHandlersOpen.apply(this, arguments);
-              try {
-                mainWin.Zotero_Tabs.close(curId);
-              } catch (e) {
-                Zotero.logError(e);
-              }
-              return res;
-            }
-          }
-        }
+        session.compareReader.uninit();
       } catch (e) {
         Zotero.logError(e);
       }
-      return originalFileHandlersOpen.apply(this, arguments);
-    };
-  }
-
-  function uninstallDoubleClickHook() {
-    if (originalFileHandlersOpen && Zotero.FileHandlers) {
-      Zotero.FileHandlers.open = originalFileHandlersOpen;
-      originalFileHandlersOpen = null;
+      session.compareReader = null;
     }
-  }
 
-  function injectLocalization(win) {
     try {
-      if (
-        win &&
-        win.MozXULElement &&
-        typeof win.MozXULElement.insertFTLIfNeeded === "function"
-      ) {
-        win.MozXULElement.insertFTLIfNeeded(FTL_FILE);
-      }
-    } catch (e) {
-      Zotero.logError(e);
+      session.resizer.remove();
+    } catch (e) {}
+    try {
+      session.comparePane.remove();
+    } catch (e) {}
+
+    try {
+      const s = session.savedStyles;
+      session.tabContainer.style.display = s.containerDisplay;
+      session.tabContainer.style.flexDirection = s.containerFlexDirection;
+      session.tabContainer.style.alignItems = s.containerAlignItems;
+      session.tabContainer.style.overflow = s.containerOverflow;
+      session.primaryBrowser.style.order = s.primaryOrder;
+      session.primaryBrowser.style.flex = s.primaryFlex;
+      session.primaryBrowser.style.minWidth = s.primaryMinWidth;
+      session.primaryBrowser.style.minHeight = s.primaryMinHeight;
+    } catch (e) {}
+
+    updateCompareButtonState(session.primaryReader, false);
+  }
+
+  function toggleCompareSession(primaryReader) {
+    if (!primaryReader || !primaryReader.tabID) return;
+    if (compareSessions.has(primaryReader.tabID)) {
+      closeCompareSession(primaryReader.tabID);
+    } else {
+      openCompareSession(primaryReader);
     }
   }
+
+  async function openCompareForPair(primaryAtt, compareAtt, mainWin) {
+    if (!primaryAtt || !compareAtt) return;
+    const reader = await Zotero.Reader.open(primaryAtt.id);
+    let activeReader = reader;
+    if (!activeReader) {
+      activeReader = (Zotero.Reader._readers || []).find(
+        (r) => r.itemID === primaryAtt.id && !r._isTabClosed
+      );
+    }
+    if (activeReader) {
+      if (activeReader._initPromise) {
+        await activeReader._initPromise;
+      }
+      openCompareSession(activeReader, compareAtt);
+    }
+  }
+
+  // =========================================================================
+  // 4. Native Reader Toolbar Injection (Snapshot JS toggle + Sibling Switcher
+  //    + Compare Button)
+  // =========================================================================
 
   function buildNativeToolbarGroup(reader, doc) {
     if (!reader || !doc || !reader.itemID) return null;
     if (doc.querySelector(".ihv-native-toolbar-group")) return null;
     const curAtt = Zotero.Items.get(reader.itemID);
     if (!curAtt || !curAtt.isAttachment()) return null;
-    const htmlAtt = findHtmlAttachment([curAtt]);
-    if (!htmlAtt) return null;
+
+    const isSnapshot = reader._type === "snapshot";
+    const isComparePane = Boolean(reader._ihvIsComparePane);
+    const siblings = isComparePane ? [] : getSiblingAttachments(curAtt);
+    const comparableSiblings = isComparePane
+      ? []
+      : getComparableSiblingAttachments(curAtt);
+
+    // Nothing to render if PDF-only single attachment (or PDF inside compare pane)
+    if (!isSnapshot && siblings.length < 2 && comparableSiblings.length === 0) {
+      return null;
+    }
 
     const isZh = isZhLocale();
     const group = doc.createElement("div");
@@ -1201,59 +1255,100 @@
     group.style.cssText =
       "display:inline-flex;align-items:center;gap:4px;margin-inline:4px;";
 
-    const makeBtn = (label, titleText, onClick) => {
-      const btn = doc.createElement("button");
-      btn.type = "button";
-      btn.className = "toolbar-button";
-      btn.textContent = label;
-      btn.title = titleText;
-      btn.style.cssText =
-        "width:auto;min-width:0;height:24px;padding:0 7px;font-size:11.5px;font-weight:500;line-height:1;white-space:nowrap;border-radius:4px;";
-      btn.addEventListener(
+    // 1. JS Interactive toggle button on every Snapshot reader (both primary & compare pane!)
+    if (isSnapshot) {
+      const btnJs = doc.createElement("button");
+      btnJs.type = "button";
+      btnJs.className = "toolbar-button ihv-btn-js";
+      btnJs.style.cssText =
+        "width:auto;min-width:0;height:24px;padding:0 8px;font-size:11.5px;font-weight:600;line-height:1;white-space:nowrap;border-radius:4px;border:1px solid transparent;";
+
+      const rWin = reader._iframeWindow;
+      const unwrapped = rWin && (rWin.wrappedJSObject || rWin);
+      const isJsOn =
+        unwrapped && typeof unwrapped.__ihvJsEnabled === "boolean"
+          ? unwrapped.__ihvJsEnabled
+          : isJsEnabledForKey(curAtt.key);
+      updateJsToggleButtonVisual(btnJs, isJsOn);
+
+      btnJs.addEventListener(
         "click",
         (e) => {
           e.preventDefault();
           e.stopPropagation();
-          onClick();
+          toggleReaderJsMode(reader, btnJs).catch((err) => Zotero.logError(err));
         },
         false,
         true
       );
-      return btn;
-    };
+      group.appendChild(btnJs);
+    }
 
-    const openWin =
-      reader._window && reader._window.Zotero_Tabs
-        ? reader._window
-        : Zotero.getMainWindow();
+    // 2. Same-item sibling attachment dropdown (reuses current tab, zero extra tabs)
+    if (!isComparePane && siblings.length >= 2) {
+      const select = doc.createElement("select");
+      select.className = "ihv-att-switcher";
+      select.title = isZh
+        ? "在当前标签页内切换同一文献的其他附件（不新增标签页）"
+        : "Switch to another attachment of this same item in-place (no new tab)";
+      select.style.cssText =
+        "max-width:140px;height:24px;font-size:11.5px;border-radius:4px;border:1px solid var(--material-panedivider, rgba(128,128,128,0.32));background:var(--material-background, transparent);color:inherit;padding:0 6px;cursor:pointer;";
+      if (reader.tabID && compareSessions.has(reader.tabID)) {
+        select.style.display = "none";
+      }
 
-    group.appendChild(
-      makeBtn(
-        isZh ? "交互 HTML" : "HTML [JS]",
-        isZh
-          ? "在当前标签原地切换到同文献的交互式 HTML 附件（不新增标签页）"
-          : "Switch in-place to this item's interactive HTML attachment (reuses current tab)",
+      for (const s of siblings) {
+        const opt = doc.createElement("option");
+        opt.value = String(s.id);
+        opt.textContent = `[${s.kind}] ${s.title}`;
+        if (s.current) opt.selected = true;
+        select.appendChild(opt);
+      }
+
+      select.addEventListener(
+        "change",
         () => {
-          openInteractiveTab(htmlAtt, openWin).catch((e) => Zotero.logError(e));
-        }
-      )
-    );
-
-    if (curAtt.id !== htmlAtt.id && isCompareSupportedAttachment(curAtt)) {
-      group.appendChild(
-        makeBtn(
-          isZh ? "◫ 对比 HTML" : "◫ Compare HTML",
-          isZh
-            ? "在当前标签原地进入分屏对比阅读（当前文件居左，同文献 HTML 居右，支持 ⇄ 互换）"
-            : "Open side-by-side compare view (current file on left, sibling HTML on right; press ⇄ to swap)",
-          () => {
-            openInteractiveTab(htmlAtt, openWin, {
-              compareAttachment: curAtt,
-              compareOnLeft: true,
-            }).catch((e) => Zotero.logError(e));
+          const targetId = Number(select.value);
+          if (targetId && targetId !== curAtt.id) {
+            switchReaderToSiblingInPlace(reader, targetId).catch((err) =>
+              Zotero.logError(err)
+            );
           }
-        )
+        },
+        false,
+        true
       );
+      group.appendChild(select);
+    }
+
+    // 3. Dual-native-reader Split Compare button (same-item siblings only)
+    if (!isComparePane && comparableSiblings.length > 0 && reader.tabID) {
+      const btnCompare = doc.createElement("button");
+      btnCompare.type = "button";
+      btnCompare.className = "toolbar-button ihv-btn-compare";
+      btnCompare.textContent = isZh ? "◫ 对比" : "◫ Compare";
+      btnCompare.title = isZh
+        ? "在当前标签页开启双原生阅读器分屏对比（支持 HTML/PDF 双侧同时高亮批注）"
+        : "Open dual-native-reader split view with a sibling attachment (both panes support full native annotations)";
+      btnCompare.style.cssText =
+        "width:auto;min-width:0;height:24px;padding:0 8px;font-size:11.5px;font-weight:500;line-height:1;white-space:nowrap;border-radius:4px;";
+      const isOpen = compareSessions.has(reader.tabID);
+      if (isOpen) {
+        btnCompare.setAttribute("aria-pressed", "true");
+        btnCompare.style.background = "var(--accent-blue, #2563eb)";
+        btnCompare.style.color = "#ffffff";
+      }
+      btnCompare.addEventListener(
+        "click",
+        (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleCompareSession(reader);
+        },
+        false,
+        true
+      );
+      group.appendChild(btnCompare);
     }
 
     return group;
@@ -1264,9 +1359,12 @@
       const readers = (Zotero.Reader && Zotero.Reader._readers) || [];
       for (const reader of readers) {
         try {
-          const rDoc = reader && reader._iframeWindow && reader._iframeWindow.document;
+          const rDoc =
+            reader && reader._iframeWindow && reader._iframeWindow.document;
           if (!rDoc) continue;
-          const customSec = rDoc.querySelector(".toolbar .custom-sections") || rDoc.querySelector(".custom-sections");
+          const customSec =
+            rDoc.querySelector(".toolbar .custom-sections") ||
+            rDoc.querySelector(".custom-sections");
           if (!customSec) continue;
           const group = buildNativeToolbarGroup(reader, rDoc);
           if (!group) continue;
@@ -1295,9 +1393,7 @@
     readerToolbarHandler = (event) => {
       try {
         const { reader, doc, append } = event || {};
-        if (!reader || !doc || typeof append !== "function") {
-          return;
-        }
+        if (!reader || !doc || typeof append !== "function") return;
         const group = buildNativeToolbarGroup(reader, doc);
         if (group) {
           append(group);
@@ -1323,12 +1419,210 @@
     try {
       const readers = (Zotero.Reader && Zotero.Reader._readers) || [];
       for (const reader of readers) {
-        const rDoc = reader && reader._iframeWindow && reader._iframeWindow.document;
+        const rDoc =
+          reader && reader._iframeWindow && reader._iframeWindow.document;
         if (!rDoc) continue;
-        rDoc.querySelectorAll(".ihv-native-toolbar-group").forEach((el) => el.remove());
+        rDoc
+          .querySelectorAll(".ihv-native-toolbar-group")
+          .forEach((el) => el.remove());
       }
     } catch (e) {
       // ignore
+    }
+  }
+
+  // =========================================================================
+  // 5. Same-Item Single-Tab Double-Click Hook (No Duplicate Tabs for Siblings)
+  // =========================================================================
+
+  function installSiblingSingleTabHook() {
+    if (
+      originalFileHandlersOpen ||
+      !Zotero.FileHandlers ||
+      typeof Zotero.FileHandlers.open !== "function"
+    ) {
+      return;
+    }
+    originalFileHandlersOpen = Zotero.FileHandlers.open;
+    Zotero.FileHandlers.open = async function (item, params) {
+      try {
+        const mainWin = (params && params.window) || Zotero.getMainWindow();
+        if (
+          item &&
+          item.parentItemID &&
+          isReaderSupportedAttachment(item) &&
+          !(params && params.openInWindow) &&
+          mainWin &&
+          mainWin.Zotero_Tabs
+        ) {
+          const existingSame = (mainWin.Zotero_Tabs._tabs || []).find(
+            (t) => t.data && t.data.itemID === item.id
+          );
+          if (!existingSame) {
+            const curId = mainWin.Zotero_Tabs.selectedID;
+            let siblingReader = curId ? Zotero.Reader.getByTabID(curId) : null;
+            if (siblingReader) {
+              const curAtt = Zotero.Items.get(siblingReader.itemID);
+              if (!curAtt || curAtt.parentItemID !== item.parentItemID) {
+                siblingReader = null;
+              }
+            }
+            // Also reuse an already-open tab of a sibling attachment from the same parent item
+            if (!siblingReader) {
+              siblingReader = (Zotero.Reader._readers || []).find((r) => {
+                if (!r || !r.tabID || r._isTabClosed || r.itemID === item.id) {
+                  return false;
+                }
+                if (compareSessions.has(r.tabID)) return false;
+                const a = Zotero.Items.get(r.itemID);
+                return Boolean(a && a.parentItemID === item.parentItemID);
+              });
+            }
+            if (
+              siblingReader &&
+              siblingReader.itemID !== item.id &&
+              !compareSessions.has(siblingReader.tabID)
+            ) {
+              await switchReaderToSiblingInPlace(siblingReader, item.id);
+              return true;
+            }
+          }
+        }
+      } catch (e) {
+        Zotero.logError(e);
+      }
+      return originalFileHandlersOpen.apply(this, arguments);
+    };
+  }
+
+  function uninstallSiblingSingleTabHook() {
+    if (originalFileHandlersOpen && Zotero.FileHandlers) {
+      Zotero.FileHandlers.open = originalFileHandlersOpen;
+      originalFileHandlersOpen = null;
+    }
+  }
+
+  // =========================================================================
+  // 6. Window Listeners, Notifier Sync, Localization & Context Menus
+  // =========================================================================
+
+  function injectLocalization(win) {
+    try {
+      if (
+        win &&
+        win.MozXULElement &&
+        typeof win.MozXULElement.insertFTLIfNeeded === "function"
+      ) {
+        win.MozXULElement.insertFTLIfNeeded(FTL_FILE);
+      }
+    } catch (e) {
+      Zotero.logError(e);
+    }
+  }
+
+  function attachWindowListeners(win) {
+    if (!win || registeredWindows.has(win)) return;
+    const onReaderDocLoaded = (event) => {
+      try {
+        const doc = event.target;
+        if (!doc || typeof doc.URL !== "string") return;
+        if (!doc.URL.startsWith(READER_HTML_URI)) return;
+        injectReaderPatchIntoDocument(doc);
+      } catch (e) {
+        Zotero.logError(e);
+      }
+    };
+    // Capture phase ensures our patch runs BEFORE ReaderTab._handleLoad & createReader()
+    win.addEventListener("DOMContentLoaded", onReaderDocLoaded, true);
+    windowLoadListeners.set(win, onReaderDocLoaded);
+    registeredWindows.add(win);
+  }
+
+  function detachWindowListeners(win) {
+    if (!win) return;
+    const fn = windowLoadListeners.get(win);
+    if (fn) {
+      try {
+        win.removeEventListener("DOMContentLoaded", fn, true);
+      } catch (e) {}
+      windowLoadListeners.delete(win);
+    }
+    registeredWindows.delete(win);
+  }
+
+  function registerNotifier() {
+    if (notifierID) return;
+    notifierID = Zotero.Notifier.registerObserver(
+      {
+        notify(event, type, ids, extraData) {
+          if (type === "tab" && event === "close") {
+            for (const id of ids) {
+              if (compareSessions.has(id)) {
+                closeCompareSession(id);
+              }
+            }
+            return;
+          }
+          if (type === "item" && compareSessions.size > 0) {
+            for (const [tabID, session] of Array.from(compareSessions.entries())) {
+              const cr = session.compareReader;
+              if (!cr || cr._isTabClosed) continue;
+              if (event === "delete" && ids.includes(cr.itemID)) {
+                closeCompareSession(tabID);
+                continue;
+              }
+              const item = Zotero.Items.get(cr.itemID);
+              if (!item) continue;
+              if (
+                event === "trash" &&
+                (ids.includes(item.id) || ids.includes(item.parentItemID))
+              ) {
+                closeCompareSession(tabID);
+                continue;
+              }
+              if (event === "delete") {
+                const gone = (cr.annotationItemIDs || []).filter((x) =>
+                  ids.includes(x)
+                );
+                if (gone.length) {
+                  const keys = gone
+                    .map((id) => extraData && extraData[id] && extraData[id].key)
+                    .filter(Boolean);
+                  if (keys.length) cr.unsetAnnotations(keys);
+                }
+              } else if (event === "add" || event === "modify") {
+                const annItems = item.getAnnotations();
+                cr.annotationItemIDs = annItems.map((x) => x.id);
+                const affected = annItems.filter(
+                  ({ id }) =>
+                    ids.includes(id) &&
+                    !(
+                      extraData &&
+                      extraData[id] &&
+                      extraData[id].instanceID === cr._instanceID
+                    )
+                );
+                if (affected.length) {
+                  cr.setAnnotations(affected);
+                }
+              }
+            }
+          }
+        },
+      },
+      ["tab", "item"],
+      "interactive-html-viewer"
+    );
+  }
+
+  function unregisterNotifier() {
+    if (notifierID) {
+      try {
+        Zotero.Notifier.unregisterObserver(notifierID);
+      } catch (e) {
+        Zotero.logError(e);
+      }
+      notifierID = null;
     }
   }
 
@@ -1352,10 +1646,11 @@
               context.setVisible(Boolean(att));
             }
           },
-          onCommand: (event, context) => {
+          onCommand: async (event, context) => {
             const att = findHtmlAttachment(context && context.items);
             if (att) {
-              openInteractiveTab(att, (event && event.view) || Zotero.getMainWindow());
+              setJsOverrideForKey(att.key, true);
+              await Zotero.Reader.open(att.id);
             }
           },
         },
@@ -1364,20 +1659,19 @@
           l10nID: "ihv-menu-compare-sibling",
           icon: ICON_URI,
           onShowing: (event, context) => {
-            const pair = findComparePair(context && context.items);
+            const pair = findComparePairFromSelection(context && context.items);
             if (context && typeof context.setVisible === "function") {
               context.setVisible(Boolean(pair));
             }
           },
           onCommand: (event, context) => {
-            const pair = findComparePair(context && context.items);
+            const pair = findComparePairFromSelection(context && context.items);
             if (pair) {
-              const single = context && context.items && context.items[0];
-              const invokedFromCompare = Boolean(single && single.id === pair.compareAtt.id);
-              openInteractiveTab(pair.primaryHtml, (event && event.view) || Zotero.getMainWindow(), {
-                compareAttachment: pair.compareAtt,
-                compareOnLeft: invokedFromCompare,
-              });
+              openCompareForPair(
+                pair.primaryAtt,
+                pair.compareAtt,
+                (event && event.view) || Zotero.getMainWindow()
+              ).catch((e) => Zotero.logError(e));
             }
           },
         },
@@ -1386,48 +1680,28 @@
     if (itemMenuID) registeredMenus.push(itemMenuID);
 
     const tabMenuID = Zotero.MenuManager.registerMenu({
-      menuID: "ihv-tab-switch-menu",
+      menuID: "ihv-tab-compare-menu",
       pluginID: PLUGIN_ID,
       target: "main/tab",
       menus: [
         {
           menuType: "menuitem",
-          l10nID: "ihv-menu-switch-interactive",
-          icon: ICON_URI,
-          onShowing: (event, context) => {
-            const isOtherTab = context && context.tabType && context.tabType !== TAB_TYPE;
-            const att = findHtmlAttachment(context && context.items);
-            if (context && typeof context.setVisible === "function") {
-              context.setVisible(Boolean(isOtherTab && att));
-            }
-          },
-          onCommand: (event, context) => {
-            const att = findHtmlAttachment(context && context.items);
-            if (att) {
-              openInteractiveTab(att, (event && event.view) || Zotero.getMainWindow());
-            }
-          },
-        },
-        {
-          menuType: "menuitem",
           l10nID: "ihv-menu-compare-sibling",
           icon: ICON_URI,
           onShowing: (event, context) => {
-            const isOtherTab = context && context.tabType && context.tabType !== TAB_TYPE;
-            const pair = findComparePair(context && context.items);
+            const pair = findComparePairFromSelection(context && context.items);
             if (context && typeof context.setVisible === "function") {
-              context.setVisible(Boolean(isOtherTab && pair));
+              context.setVisible(Boolean(pair));
             }
           },
           onCommand: (event, context) => {
-            const pair = findComparePair(context && context.items);
+            const pair = findComparePairFromSelection(context && context.items);
             if (pair) {
-              const single = context && context.items && context.items[0];
-              const invokedFromCompare = Boolean(single && single.id === pair.compareAtt.id);
-              openInteractiveTab(pair.primaryHtml, (event && event.view) || Zotero.getMainWindow(), {
-                compareAttachment: pair.compareAtt,
-                compareOnLeft: invokedFromCompare,
-              });
+              openCompareForPair(
+                pair.primaryAtt,
+                pair.compareAtt,
+                (event && event.view) || Zotero.getMainWindow()
+              ).catch((e) => Zotero.logError(e));
             }
           },
         },
@@ -1440,29 +1714,38 @@
     async startup() {
       for (const win of Zotero.getMainWindows()) {
         injectLocalization(win);
-        registerTabSupport(win);
+        attachWindowListeners(win);
       }
+      registerNotifier();
       registerMenus();
+      upgradeExistingSnapshotReaders();
       registerNativeReaderToolbar();
-      installDoubleClickHook();
-      Zotero.debug("[InteractiveHTMLViewer] Started v1.3.0 successfully");
+      installSiblingSingleTabHook();
+      Zotero.debug("[InteractiveHTMLViewer] Started v2.0.0 (Native Reader Enhancement)");
     },
 
     onMainWindowLoad(win) {
       injectLocalization(win);
-      registerTabSupport(win);
+      attachWindowListeners(win);
     },
 
     onMainWindowUnload(win) {
-      unregisterTabSupport(win);
+      detachWindowListeners(win);
     },
 
-    openInteractiveTab,
-    openNativeReader,
+    toggleReaderJsMode,
+    openCompareSession,
+    closeCompareSession,
+    toggleCompareSession,
+    compareSessions,
 
     shutdown() {
-      uninstallDoubleClickHook();
+      uninstallSiblingSingleTabHook();
       unregisterNativeReaderToolbar();
+      unregisterNotifier();
+      for (const tabID of Array.from(compareSessions.keys())) {
+        closeCompareSession(tabID);
+      }
       for (const menuID of registeredMenus.splice(0)) {
         try {
           Zotero.MenuManager.unregisterMenu(menuID);
@@ -1470,33 +1753,9 @@
           Zotero.logError(e);
         }
       }
-      for (const win of Zotero.getMainWindows()) {
-        if (win.Zotero_Tabs && Array.isArray(win.Zotero_Tabs._tabs)) {
-          const tabIds = win.Zotero_Tabs._tabs
-            .filter((t) => win.Zotero_Tabs.parseTabType(t.type).tabContentType === TAB_TYPE)
-            .map((t) => t.id);
-          if (tabIds.length > 0) {
-            try {
-              win.Zotero_Tabs.close(tabIds);
-            } catch (e) {
-              Zotero.logError(e);
-            }
-          }
-        }
-        unregisterTabSupport(win);
-      }
       for (const win of Array.from(registeredWindows)) {
-        unregisterTabSupport(win);
+        detachWindowListeners(win);
       }
-      for (const cleanup of activeTabCleanups.values()) {
-        try {
-          cleanup();
-        } catch (e) {
-          Zotero.logError(e);
-        }
-      }
-      activeTabCleanups.clear();
-      activeTabs.clear();
     },
   };
 })();

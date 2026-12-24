@@ -19,7 +19,6 @@ DIST_UPDATE = DIST / "update.json"
 INCLUDE_FILES = [
     "manifest.json",
     "bootstrap.js",
-    "content/host.html",
     "content/icons/icon.svg",
     "content/icons/store-icon.svg",
     "content/icons/icon-48.png",
