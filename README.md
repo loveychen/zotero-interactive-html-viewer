@@ -34,7 +34,7 @@ Instead of replacing Zotero's reader with a separate custom tab, **Interactive H
 3. **Dual-Native-Reader Split-Screen Compare (`◫ Compare`)**
    - Click `◫ Compare` on any native PDF or HTML tab (when the same item has a sibling attachment) to mount a **second full native Zotero Reader** side-by-side inside the same tab.
    - **Both panes are full native Zotero Readers**: annotate both your PDF and your interactive HTML report simultaneously.
-   - **Zero Primary-File Assumption**: Whichever attachment you start from stays untouched on the left; press `⇄` to swap left/right instantly with zero reload, `⬓` to toggle horizontal/vertical split, drag the divider to resize (double-click to reset 50/50), or switch among multiple sibling attachments from the compare header.
+   - **Shared Single Toolbar, Resizable Split (`15%–85%`) & Two-Tier Sync Scroll**: Compare controls (sibling selector, compare-pane JS toggle, per-item **Sync Scroll** toggle, `50:50 / 35:65 / 65:35` ratio presets, `⇄` zero-reload swap, `⬓` horizontal/vertical split, and `✕` close) sit cleanly inside the single full-width native toolbar—keeping Zotero's right-sidebar toggle at the far top-right edge. Configure global defaults in **Settings → Interactive HTML Viewer** (Sync Scroll is OFF by default), while toolbar buttons override only the current item without changing global defaults. Drag the center divider smoothly to resize (live ratio badge, center snap, double-click/arrow keys to reset/adjust, persisted across sessions).
 
 ---
 

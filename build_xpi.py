@@ -23,6 +23,7 @@ INCLUDE_FILES = [
     "content/icons/store-icon.svg",
     "content/icons/icon-48.png",
     "content/icons/icon-96.png",
+    "content/preferences.xhtml",
     "content/scripts/viewer.js",
     "locale/en-US/interactive-html-viewer.ftl",
     "locale/zh-CN/interactive-html-viewer.ftl",
