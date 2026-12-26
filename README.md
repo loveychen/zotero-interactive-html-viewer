@@ -1,5 +1,12 @@
 # Zotero Interactive HTML Viewer
 
+[![Zotero 中文社区 · 已收录](https://zotero-chinese.com/badges/listed.svg)](https://zotero-chinese.com/plugins/)
+[![Zotero Add-on Market](https://img.shields.io/badge/Zotero-Add--on%20Market-4072E5?logo=zotero&logoColor=white)](https://github.com/syt2/zotero-addons)
+[![Release](https://img.shields.io/github/v/release/loveychen/zotero-interactive-html-viewer?logo=github)](https://github.com/loveychen/zotero-interactive-html-viewer/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/loveychen/zotero-interactive-html-viewer/total?logo=github)](https://github.com/loveychen/zotero-interactive-html-viewer/releases)
+[![Zotero 8–11](https://img.shields.io/badge/Zotero-8%E2%80%9311-CC2936?logo=zotero&logoColor=white)](https://www.zotero.org)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+
 **Enhance Zotero's native reader in-place** — run full JavaScript inside HTML snapshots without losing native highlights, underlines, notes, sidebars, or session restore, and compare sibling HTML/PDF attachments side-by-side in **dual native readers**.
 
 > Built for Zotero 8, 9, 10, and 11 (`strict_min_version: 8.0`, `strict_max_version: 11.*`).
