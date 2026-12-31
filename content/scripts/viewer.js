@@ -501,104 +501,191 @@
     return out;
   }
 
+  function setupDynamicAnnotationSyncForDoc(iframe, doc, win) {
+    try {
+      if (!iframe || !doc || !win) return;
+      if (doc.__ihvObserversAttached) return;
+
+      function attachNow() {
+        try {
+          if (!doc.body || doc.__ihvObserversAttached) return;
+          doc.__ihvObserversAttached = true;
+
+          var timer = null;
+          var scheduled = false;
+
+          function refreshAnnotations() {
+            timer = null;
+            scheduled = false;
+            try {
+              var views = findViewsForIframe(iframe);
+              for (var i = 0; i < views.length; i++) {
+                var v = views[i];
+                if (!v || typeof v._renderAnnotations !== "function") continue;
+                if (v._displayedAnnotationCache && typeof v._displayedAnnotationCache === "object") {
+                  v._displayedAnnotationCache = new WeakMap();
+                }
+                if (v._boundingPageRectCache && typeof v._boundingPageRectCache === "object") {
+                  v._boundingPageRectCache = new WeakMap();
+                }
+                v._renderAnnotations();
+              }
+            } catch (e) {
+              // ignore transient layout errors
+            }
+          }
+
+          function scheduleRefresh() {
+            if (scheduled) return;
+            scheduled = true;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(function () {
+              if (typeof win.requestAnimationFrame === "function") {
+                win.requestAnimationFrame(refreshAnnotations);
+              } else {
+                refreshAnnotations();
+              }
+            }, 55);
+          }
+
+          function isInsideAnnotationOverlay(node) {
+            var cur = node;
+            while (cur) {
+              if (cur.id === "annotation-overlay") return true;
+              cur = cur.parentNode || cur.host;
+            }
+            return false;
+          }
+
+          var mo = new win.MutationObserver(function (mutations) {
+            for (var i = 0; i < mutations.length; i++) {
+              var m = mutations[i];
+              if (!isInsideAnnotationOverlay(m.target)) {
+                scheduleRefresh();
+                return;
+              }
+            }
+          });
+
+          mo.observe(doc.body, {
+            attributes: true,
+            attributeFilter: [
+              "class",
+              "style",
+              "hidden",
+              "open",
+              "aria-hidden",
+              "aria-expanded",
+              "aria-selected",
+            ],
+            childList: true,
+            subtree: true,
+          });
+
+          if (typeof win.ResizeObserver === "function") {
+            var ro = new win.ResizeObserver(function () {
+              scheduleRefresh();
+            });
+            ro.observe(doc.body);
+          }
+
+          // Prevent DOMView._handleClick from overriding JS-handled '#' / 'javascript:' links
+          // when page JS already called event.preventDefault()
+          doc.addEventListener("click", function (ev) {
+            var a = ev.target && ev.target.closest ? ev.target.closest("a") : null;
+            if (!a) return;
+            var href = (a.getAttribute("href") || "").trim();
+            if (ev.defaultPrevented && (!href || href === "#" || /^javascript:/i.test(href))) {
+              ev.stopPropagation();
+            }
+          }, false);
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      if (doc.readyState === "complete" || (doc.readyState === "interactive" && doc.body)) {
+        attachNow();
+      } else {
+        doc.addEventListener("DOMContentLoaded", attachNow, { once: true });
+        doc.addEventListener("readystatechange", function onRS() {
+          if (doc.readyState === "complete") {
+            doc.removeEventListener("readystatechange", onRS);
+            attachNow();
+          }
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  function patchChildDocumentWrite(iframe) {
+    try {
+      if (!iframe || !isSnapshotViewIframe(iframe)) return;
+      var childWin = iframe.contentWindow;
+      if (!childWin || childWin.__ihvDocWritePatched) return;
+      var docProto = childWin.Document && childWin.Document.prototype;
+      if (!docProto || typeof docProto.write !== "function") return;
+      childWin.__ihvDocWritePatched = true;
+
+      function rewriteWriteArgs(argsLike) {
+        var out = new Array(argsLike.length);
+        for (var i = 0; i < argsLike.length; i++) {
+          var part = argsLike[i];
+          out[i] =
+            typeof part === "string" && /Content-Security-Policy/i.test(part)
+              ? rewriteSrcdocForJs(part)
+              : part;
+        }
+        return out;
+      }
+
+      var origWrite = docProto.write;
+      docProto.write = function () {
+        if (window.__ihvJsEnabled && isSnapshotViewIframe(iframe)) {
+          return origWrite.apply(this, rewriteWriteArgs(arguments));
+        }
+        return origWrite.apply(this, arguments);
+      };
+
+      if (typeof docProto.writeln === "function") {
+        var origWriteln = docProto.writeln;
+        docProto.writeln = function () {
+          if (window.__ihvJsEnabled && isSnapshotViewIframe(iframe)) {
+            return origWriteln.apply(this, rewriteWriteArgs(arguments));
+          }
+          return origWriteln.apply(this, arguments);
+        };
+      }
+
+      if (typeof docProto.close === "function") {
+        var origClose = docProto.close;
+        docProto.close = function () {
+          var ret = origClose.apply(this, arguments);
+          if (window.__ihvJsEnabled && isSnapshotViewIframe(iframe)) {
+            setupDynamicAnnotationSyncForDoc(iframe, this, childWin);
+          }
+          return ret;
+        };
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
   function attachDynamicAnnotationSync(iframe) {
     if (!iframe || iframe.__ihvSyncAttached) return;
     iframe.__ihvSyncAttached = true;
 
     iframe.addEventListener("load", function () {
       try {
+        patchChildDocumentWrite(iframe);
         var doc = iframe.contentDocument;
         var win = iframe.contentWindow;
-        if (!doc || !doc.body || !win) return;
-
-        var timer = null;
-        var scheduled = false;
-
-        function refreshAnnotations() {
-          timer = null;
-          scheduled = false;
-          try {
-            var views = findViewsForIframe(iframe);
-            for (var i = 0; i < views.length; i++) {
-              var v = views[i];
-              if (!v || typeof v._renderAnnotations !== "function") continue;
-              if (v._displayedAnnotationCache && typeof v._displayedAnnotationCache === "object") {
-                v._displayedAnnotationCache = new WeakMap();
-              }
-              if (v._boundingPageRectCache && typeof v._boundingPageRectCache === "object") {
-                v._boundingPageRectCache = new WeakMap();
-              }
-              v._renderAnnotations();
-            }
-          } catch (e) {
-            // ignore transient layout errors
-          }
+        if (doc && doc.body && doc.body.childNodes.length > 0 && win) {
+          setupDynamicAnnotationSyncForDoc(iframe, doc, win);
         }
-
-        function scheduleRefresh() {
-          if (scheduled) return;
-          scheduled = true;
-          if (timer) clearTimeout(timer);
-          timer = setTimeout(function () {
-            if (typeof win.requestAnimationFrame === "function") {
-              win.requestAnimationFrame(refreshAnnotations);
-            } else {
-              refreshAnnotations();
-            }
-          }, 55);
-        }
-
-        function isInsideAnnotationOverlay(node) {
-          var cur = node;
-          while (cur) {
-            if (cur.id === "annotation-overlay") return true;
-            cur = cur.parentNode || cur.host;
-          }
-          return false;
-        }
-
-        var mo = new win.MutationObserver(function (mutations) {
-          for (var i = 0; i < mutations.length; i++) {
-            var m = mutations[i];
-            if (!isInsideAnnotationOverlay(m.target)) {
-              scheduleRefresh();
-              return;
-            }
-          }
-        });
-
-        mo.observe(doc.body, {
-          attributes: true,
-          attributeFilter: [
-            "class",
-            "style",
-            "hidden",
-            "open",
-            "aria-hidden",
-            "aria-expanded",
-            "aria-selected",
-          ],
-          childList: true,
-          subtree: true,
-        });
-
-        if (typeof win.ResizeObserver === "function") {
-          var ro = new win.ResizeObserver(function () {
-            scheduleRefresh();
-          });
-          ro.observe(doc.body);
-        }
-
-        // Prevent DOMView._handleClick from overriding JS-handled '#' / 'javascript:' links
-        // when page JS already called event.preventDefault()
-        doc.addEventListener("click", function (ev) {
-          var a = ev.target && ev.target.closest ? ev.target.closest("a") : null;
-          if (!a) return;
-          var href = (a.getAttribute("href") || "").trim();
-          if (ev.defaultPrevented && (!href || href === "#" || /^javascript:/i.test(href))) {
-            ev.stopPropagation();
-          }
-        }, false);
       } catch (e) {
         // ignore
       }
@@ -608,18 +695,44 @@
   // Wrap HTMLIFrameElement.prototype.setAttribute for 'csp'
   var origSetAttr = HTMLIFrameElement.prototype.setAttribute;
   HTMLIFrameElement.prototype.setAttribute = function (name, value) {
-    if (
-      window.__ihvJsEnabled &&
-      String(name).toLowerCase() === "csp" &&
-      isSnapshotViewIframe(this)
-    ) {
-      try {
-        this.sandbox.add("allow-scripts");
-      } catch (e) {}
-      return origSetAttr.call(this, name, rewriteCspForJs(value));
+    if (String(name).toLowerCase() === "csp" && isSnapshotViewIframe(this)) {
+      if (window.__ihvJsEnabled) {
+        try {
+          this.sandbox.add("allow-scripts");
+        } catch (e) {}
+        attachDynamicAnnotationSync(this);
+        return origSetAttr.call(this, name, rewriteCspForJs(value));
+      } else {
+        try {
+          this.sandbox.remove("allow-scripts");
+        } catch (e) {}
+      }
     }
     return origSetAttr.call(this, name, value);
   };
+
+  // Zotero 11+ loads HTML snapshots via about:blank + iframe.contentDocument.open()/write()/close()
+  // instead of iframe.srcdoc. Intercept contentDocument access to patch child Document.prototype.write
+  // before loadIFrameHTML writes the <meta http-equiv="Content-Security-Policy"> tag.
+  var contentDocDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentDocument");
+  if (contentDocDesc && typeof contentDocDesc.get === "function") {
+    Object.defineProperty(HTMLIFrameElement.prototype, "contentDocument", {
+      configurable: true,
+      enumerable: contentDocDesc.enumerable,
+      get: function () {
+        var doc = contentDocDesc.get.call(this);
+        if (doc && window.__ihvJsEnabled && isSnapshotViewIframe(this)) {
+          try {
+            if (!this.sandbox.contains("allow-scripts")) {
+              this.sandbox.add("allow-scripts");
+            }
+          } catch (e) {}
+          patchChildDocumentWrite(this);
+        }
+        return doc;
+      },
+    });
+  }
 
   // Wrap HTMLIFrameElement.prototype.srcdoc setter
   var srcdocDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "srcdoc");
